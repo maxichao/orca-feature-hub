@@ -1,0 +1,1958 @@
+// Components sidebar panel for 跨项目需求管家 (local.feature-hub).
+import {
+  atom,
+  Badge,
+  Box,
+  Button,
+  Callout,
+  Checkbox,
+  Code,
+  EmptyState,
+  Heading,
+  IconButton,
+  Input,
+  plugin,
+  read,
+  Row,
+  Select,
+  Separator,
+  set,
+  shell,
+  Skeleton,
+  Stack,
+  Switch,
+  Tab,
+  Tabs,
+  Text,
+  Textarea,
+  update,
+  type PanelContext,
+  type Tone
+} from 'orca'
+import type {
+  AgentState,
+  AutoGroupCandidate,
+  BatchCreateRepoResult,
+  DashboardSnapshot,
+  FeatureBranchRef,
+  FeatureGroup,
+  FeatureStatus,
+  LocalBranchSnapshot,
+  ProjectSnapshot,
+  WorkspaceSnapshot
+} from './protocol'
+
+type ActiveView =
+  | { kind: 'none' }
+  | { kind: 'auto-group' }
+  | { kind: 'create-feature' }
+  | { kind: 'edit-feature'; featureId: string }
+  | { kind: 'batch-create'; featureId: string }
+  | { kind: 'attach-workspace'; featureId: string }
+  | { kind: 'launch-agent'; workspaceId: string; projectName: string; branch: string }
+  | { kind: 'add-mr'; featureId: string }
+
+type FeedbackState = {
+  tone: Tone
+  title: string
+  details?: string[]
+} | null
+
+const STATUS_OPTIONS: readonly { value: FeatureStatus; label: string }[] = [
+  { value: 'in-progress', label: '进行中' },
+  { value: 'testing', label: '测试中' },
+  { value: 'merging', label: '待合并' },
+  { value: 'archived', label: '已归档' }
+]
+
+const ACTIVE_STATUS_OPTIONS: readonly { value: FeatureStatus; label: string }[] = [
+  { value: 'in-progress', label: '进行中' },
+  { value: 'testing', label: '测试中' },
+  { value: 'merging', label: '待合并' }
+]
+
+const AGENT_OPTIONS: readonly { value: string; label: string }[] = [
+  { value: 'antigravity', label: 'Antigravity' },
+  { value: 'claude', label: 'Claude Code' },
+  { value: 'codex', label: 'Codex' },
+  { value: 'cursor', label: 'Cursor' }
+]
+
+const MAX_VISIBLE_PROJECTS = 15
+
+// --- Keyed Atoms (survive hot reload) ---
+const snapshotAtom = atom<DashboardSnapshot | null>('hub.snapshot', null)
+const loadingAtom = atom<boolean>('hub.loading', true)
+const busyAtom = atom<boolean>('hub.busy', false)
+const searchAtom = atom<string>('hub.search', '')
+const tabAtom = atom<'active' | 'archived'>('hub.tab', 'active', { persist: 'plugin' })
+const activeViewAtom = atom<ActiveView>('hub.activeView', { kind: 'none' })
+const feedbackAtom = atom<FeedbackState>('hub.feedback', null)
+const confirmDeleteAtom = atom<string | null>('hub.confirmDelete', null)
+
+// Form atoms
+const formNameAtom = atom<string>('form.name', '')
+const formStatusAtom = atom<FeatureStatus>('form.status', 'in-progress')
+const formNotesAtom = atom<string>('form.notes', '')
+const formWithBatchAtom = atom<boolean>('form.withBatch', false)
+const formBranchAtom = atom<string>('form.branch', '')
+const formBaseBranchAtom = atom<string>('form.baseBranch', '')
+const formProjectSearchAtom = atom<string>('form.projectSearch', '')
+const formSelectedProjectsAtom = atom<string[]>('form.selectedProjects', [])
+const formShowAllProjectsAtom = atom<boolean>('form.showAllProjects', false)
+
+const formAttachSearchAtom = atom<string>('form.attachSearch', '')
+const formSelectedWorkspacesAtom = atom<string[]>('form.selectedWorkspaces', [])
+const formSelectedBranchRefsAtom = atom<string[]>('form.selectedBranchRefs', [])
+
+const formAgentAtom = atom<string>('form.agent', 'antigravity', { persist: 'plugin' })
+const formPromptAtom = atom<string>('form.prompt', '')
+
+const formMrLabelAtom = atom<string>('form.mrLabel', '')
+const formMrUrlAtom = atom<string>('form.mrUrl', '')
+
+const autoGroupTargetMapAtom = atom<Record<string, string>>('form.autoGroupTargets', {})
+
+// --- Helpers ---
+function branchKey(projectId: string, branch: string): string {
+  return `${projectId}::${branch}`
+}
+
+function parseBranchKey(key: string): FeatureBranchRef | null {
+  const idx = key.indexOf('::')
+  if (idx <= 0) return null
+  const projectId = key.slice(0, idx)
+  const branch = key.slice(idx + 2)
+  if (!projectId || !branch) return null
+  return { projectId, branch }
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message
+  return String(error)
+}
+
+function formatCommitDate(timestampMs: number | null | undefined): string | null {
+  if (!timestampMs || !Number.isFinite(timestampMs)) return null
+  const d = new Date(timestampMs)
+  if (Number.isNaN(d.getTime())) return null
+  const month = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${month}-${day}`
+}
+
+function statusMeta(status: FeatureStatus): { label: string; tone: Tone } {
+  switch (status) {
+    case 'in-progress':
+      return { label: '进行中', tone: 'accent' }
+    case 'testing':
+      return { label: '测试中', tone: 'warning' }
+    case 'merging':
+      return { label: '待合并', tone: 'success' }
+    case 'archived':
+      return { label: '已归档', tone: 'neutral' }
+  }
+}
+
+function agentStateMeta(state: AgentState): { label: string; tone: Tone } {
+  switch (state) {
+    case 'working':
+      return { label: '运行中', tone: 'accent' }
+    case 'permission':
+      return { label: '待确认', tone: 'warning' }
+    case 'done':
+      return { label: '已完成', tone: 'success' }
+    case 'active':
+      return { label: '活跃', tone: 'neutral' }
+    case 'inactive':
+      return { label: '空闲', tone: 'neutral' }
+  }
+}
+
+function matchesSearch(
+  feature: FeatureGroup,
+  query: string,
+  workspaces: Record<string, WorkspaceSnapshot>,
+  projectById: ReadonlyMap<string, ProjectSnapshot>
+): boolean {
+  const q = query.trim().toLowerCase()
+  if (!q) return true
+  if (feature.name.toLowerCase().includes(q)) return true
+  if (feature.notes.toLowerCase().includes(q)) return true
+  for (const link of feature.mrLinks) {
+    if (link.label.toLowerCase().includes(q) || link.url.toLowerCase().includes(q)) {
+      return true
+    }
+  }
+  for (const wsId of feature.workspaceIds) {
+    const ws = workspaces[wsId]
+    if (!ws) continue
+    if (ws.projectName.toLowerCase().includes(q)) return true
+    if (ws.branch && ws.branch.toLowerCase().includes(q)) return true
+    if (ws.name.toLowerCase().includes(q)) return true
+  }
+  for (const ref of feature.branchRefs ?? []) {
+    if (ref.branch.toLowerCase().includes(q)) return true
+    const project = projectById.get(ref.projectId)
+    if (project && project.name.toLowerCase().includes(q)) return true
+  }
+  return false
+}
+
+function resetForms(): void {
+  set(formNameAtom, '')
+  set(formStatusAtom, 'in-progress')
+  set(formNotesAtom, '')
+  set(formWithBatchAtom, false)
+  set(formBranchAtom, '')
+  set(formBaseBranchAtom, '')
+  set(formProjectSearchAtom, '')
+  set(formSelectedProjectsAtom, [])
+  set(formShowAllProjectsAtom, false)
+  set(formAttachSearchAtom, '')
+  set(formSelectedWorkspacesAtom, [])
+  set(formSelectedBranchRefsAtom, [])
+  set(formPromptAtom, '')
+  set(formMrLabelAtom, '')
+  set(formMrUrlAtom, '')
+}
+
+function closeActiveView(): void {
+  set(activeViewAtom, { kind: 'none' })
+  resetForms()
+}
+
+function showError(title: string, error: unknown): void {
+  set(feedbackAtom, {
+    tone: 'danger',
+    title,
+    details: [errorMessage(error)]
+  })
+}
+
+async function runAction<T>(fn: () => Promise<T>): Promise<T | undefined> {
+  set(busyAtom, true)
+  try {
+    return await fn()
+  } catch (error) {
+    showError('操作失败', error)
+    return undefined
+  } finally {
+    set(busyAtom, false)
+  }
+}
+
+async function refreshSnapshot(refreshGit: boolean): Promise<void> {
+  set(busyAtom, true)
+  try {
+    const next = await plugin.request('hub.snapshot', { refreshGit })
+    set(snapshotAtom, next)
+    set(loadingAtom, false)
+  } catch (error) {
+    set(loadingAtom, false)
+    showError('刷新状态失败', error)
+  } finally {
+    set(busyAtom, false)
+  }
+}
+
+// --- Actions ---
+function openCreateFeatureView(): void {
+  resetForms()
+  set(feedbackAtom, null)
+  set(activeViewAtom, { kind: 'create-feature' })
+}
+
+function openEditFeatureView(feature: FeatureGroup): void {
+  resetForms()
+  set(formNameAtom, feature.name)
+  set(formStatusAtom, feature.status)
+  set(formNotesAtom, feature.notes)
+  set(feedbackAtom, null)
+  set(activeViewAtom, { kind: 'edit-feature', featureId: feature.id })
+}
+
+function openBatchCreateView(featureId: string): void {
+  resetForms()
+  set(feedbackAtom, null)
+  set(activeViewAtom, { kind: 'batch-create', featureId })
+}
+
+function openAttachWorkspaceView(featureId: string): void {
+  resetForms()
+  set(feedbackAtom, null)
+  set(activeViewAtom, { kind: 'attach-workspace', featureId })
+}
+
+function openLaunchAgentView(ws: WorkspaceSnapshot): void {
+  set(formPromptAtom, '')
+  set(feedbackAtom, null)
+  set(activeViewAtom, {
+    kind: 'launch-agent',
+    workspaceId: ws.id,
+    projectName: ws.projectName,
+    branch: ws.branch || ws.name
+  })
+}
+
+function openAddMrView(featureId: string): void {
+  set(formMrLabelAtom, '')
+  set(formMrUrlAtom, '')
+  set(feedbackAtom, null)
+  set(activeViewAtom, { kind: 'add-mr', featureId })
+}
+
+function toggleAutoGroupView(): void {
+  const current = read(activeViewAtom)
+  if (current.kind === 'auto-group') {
+    set(activeViewAtom, { kind: 'none' })
+  } else {
+    set(feedbackAtom, null)
+    set(activeViewAtom, { kind: 'auto-group' })
+  }
+}
+
+function toggleProjectSelection(projectId: string, checked: boolean): void {
+  update(formSelectedProjectsAtom, (prev) => {
+    if (checked) {
+      return prev.includes(projectId) ? prev : [...prev, projectId]
+    }
+    return prev.filter((id) => id !== projectId)
+  })
+}
+
+function toggleWorkspaceSelection(workspaceId: string, checked: boolean): void {
+  update(formSelectedWorkspacesAtom, (prev) => {
+    if (checked) {
+      return prev.includes(workspaceId) ? prev : [...prev, workspaceId]
+    }
+    return prev.filter((id) => id !== workspaceId)
+  })
+}
+
+function toggleBranchRefSelection(key: string, checked: boolean): void {
+  update(formSelectedBranchRefsAtom, (prev) => {
+    if (checked) {
+      return prev.includes(key) ? prev : [...prev, key]
+    }
+    return prev.filter((id) => id !== key)
+  })
+}
+
+function formatBatchFeedback(
+  featureName: string,
+  results: readonly BatchCreateRepoResult[]
+): FeedbackState {
+  const okItems = results.filter((r) => r.ok)
+  const failItems = results.filter((r) => !r.ok)
+  const details: string[] = []
+  if (okItems.length > 0) {
+    details.push(`成功 (${okItems.length}): ${okItems.map((r) => r.projectName).join('、')}`)
+  }
+  for (const failed of failItems) {
+    details.push(`失败 · ${failed.projectName}: ${failed.error || '未知错误'}`)
+  }
+  return {
+    tone: failItems.length === 0 ? 'success' : okItems.length > 0 ? 'warning' : 'danger',
+    title:
+      failItems.length === 0
+        ? `已在「${featureName}」成功创建 ${okItems.length} 个工作区`
+        : `「${featureName}」批量建分支完成：成功 ${okItems.length}，失败 ${failItems.length}`,
+    details
+  }
+}
+
+async function handleCreateFeatureSubmit(): Promise<void> {
+  const name = read(formNameAtom).trim()
+  const status = read(formStatusAtom)
+  const notes = read(formNotesAtom).trim()
+  const withBatch = read(formWithBatchAtom)
+
+  if (!name) {
+    set(feedbackAtom, { tone: 'warning', title: '请输入需求名称' })
+    return
+  }
+
+  if (!withBatch) {
+    const res = await runAction(() =>
+      plugin.request('feature.create', { name, status, notes })
+    )
+    if (res) {
+      set(snapshotAtom, res.snapshot)
+      closeActiveView()
+      set(feedbackAtom, { tone: 'success', title: `已创建需求「${res.feature.name}」` })
+    }
+    return
+  }
+
+  const branchName = read(formBranchAtom).trim()
+  const baseBranch = read(formBaseBranchAtom).trim()
+  const projectIds = read(formSelectedProjectsAtom)
+  if (!branchName) {
+    set(feedbackAtom, { tone: 'warning', title: '请输入分支名称' })
+    return
+  }
+  if (projectIds.length === 0) {
+    set(feedbackAtom, { tone: 'warning', title: '请至少选择一个 Git 仓库' })
+    return
+  }
+
+  const res = await runAction(async () => {
+    const created = await plugin.request('feature.create', { name, status, notes })
+    return plugin.request('feature.batchCreateWorktrees', {
+      featureId: created.feature.id,
+      branchName,
+      ...(baseBranch ? { baseBranch } : {}),
+      projectIds
+    })
+  })
+  if (res) {
+    set(snapshotAtom, res.snapshot)
+    closeActiveView()
+    set(feedbackAtom, formatBatchFeedback(res.feature.name, res.results))
+  }
+}
+
+async function handleEditFeatureSubmit(featureId: string): Promise<void> {
+  const name = read(formNameAtom).trim()
+  const status = read(formStatusAtom)
+  const notes = read(formNotesAtom).trim()
+  if (!name) {
+    set(feedbackAtom, { tone: 'warning', title: '需求名称不能为空' })
+    return
+  }
+  const res = await runAction(() =>
+    plugin.request('feature.update', { id: featureId, name, status, notes })
+  )
+  if (res) {
+    set(snapshotAtom, res.snapshot)
+    closeActiveView()
+    set(feedbackAtom, { tone: 'success', title: `已更新需求「${res.feature.name}」` })
+  }
+}
+
+async function handleBatchCreateSubmit(featureId: string): Promise<void> {
+  const branchName = read(formBranchAtom).trim()
+  const baseBranch = read(formBaseBranchAtom).trim()
+  const projectIds = read(formSelectedProjectsAtom)
+  if (!branchName) {
+    set(feedbackAtom, { tone: 'warning', title: '请输入分支名称' })
+    return
+  }
+  if (projectIds.length === 0) {
+    set(feedbackAtom, { tone: 'warning', title: '请至少选择一个 Git 仓库' })
+    return
+  }
+  const res = await runAction(() =>
+    plugin.request('feature.batchCreateWorktrees', {
+      featureId,
+      branchName,
+      ...(baseBranch ? { baseBranch } : {}),
+      projectIds
+    })
+  )
+  if (res) {
+    set(snapshotAtom, res.snapshot)
+    closeActiveView()
+    set(feedbackAtom, formatBatchFeedback(res.feature.name, res.results))
+  }
+}
+
+async function handleAttachWorkspacesSubmit(featureId: string): Promise<void> {
+  const workspaceIds = read(formSelectedWorkspacesAtom)
+  const branchRefs = read(formSelectedBranchRefsAtom)
+    .map(parseBranchKey)
+    .filter((ref): ref is FeatureBranchRef => ref !== null)
+  const totalCount = workspaceIds.length + branchRefs.length
+  if (totalCount === 0) {
+    set(feedbackAtom, { tone: 'warning', title: '请至少选择一个工作区或本地分支' })
+    return
+  }
+  const res = await runAction(() =>
+    plugin.request('feature.attachWorkspaces', {
+      featureId,
+      ...(workspaceIds.length > 0 ? { workspaceIds } : {}),
+      ...(branchRefs.length > 0 ? { branchRefs } : {})
+    })
+  )
+  if (res) {
+    set(snapshotAtom, res.snapshot)
+    closeActiveView()
+    set(feedbackAtom, {
+      tone: 'success',
+      title: `已关联 ${totalCount} 项到「${res.feature.name}」`
+    })
+  }
+}
+
+async function handleDetachWorkspace(
+  featureId: string,
+  workspaceId: string,
+  matchingBranchRef?: FeatureBranchRef
+): Promise<void> {
+  const res = await runAction(async () => {
+    let last = await plugin.request('feature.detachWorkspace', { featureId, workspaceId })
+    if (matchingBranchRef) {
+      last = await plugin.request('feature.detachBranchRef', {
+        featureId,
+        projectId: matchingBranchRef.projectId,
+        branch: matchingBranchRef.branch
+      })
+    }
+    return last
+  })
+  if (res) {
+    set(snapshotAtom, res.snapshot)
+  }
+}
+
+async function handleDetachBranchRef(
+  featureId: string,
+  ref: FeatureBranchRef
+): Promise<void> {
+  const res = await runAction(() =>
+    plugin.request('feature.detachBranchRef', {
+      featureId,
+      projectId: ref.projectId,
+      branch: ref.branch
+    })
+  )
+  if (res) {
+    set(snapshotAtom, res.snapshot)
+  }
+}
+
+async function handleCheckoutBranch(projectId: string, branch: string): Promise<void> {
+  const res = await runAction(() =>
+    plugin.request('branch.checkout', { projectId, branch })
+  )
+  if (res) {
+    set(snapshotAtom, res.snapshot)
+    set(feedbackAtom, {
+      tone: res.ok ? 'success' : res.dirtyCount ? 'warning' : 'danger',
+      title: res.message
+    })
+  }
+}
+
+async function handleCreateWorktreeFromBranch(
+  featureId: string,
+  projectId: string,
+  branch: string
+): Promise<void> {
+  const res = await runAction(() =>
+    plugin.request('branch.createWorktree', { featureId, projectId, branch })
+  )
+  if (res) {
+    set(snapshotAtom, res.snapshot)
+    set(feedbackAtom, {
+      tone: 'success',
+      title: `已基于分支「${branch}」创建独立 Worktree 并打开`
+    })
+  }
+}
+
+async function handleLaunchAgentSubmit(workspaceId: string, projectName: string): Promise<void> {
+  const agent = read(formAgentAtom) || 'antigravity'
+  const prompt = read(formPromptAtom).trim()
+  const res = await runAction(() =>
+    plugin.request('agent.launch', {
+      workspaceId,
+      agent,
+      ...(prompt ? { prompt } : {})
+    })
+  )
+  if (res) {
+    closeActiveView()
+    set(feedbackAtom, {
+      tone: 'success',
+      title: `已在 ${projectName} 拉起 ${agent}`
+    })
+  }
+}
+
+async function handleAddMrSubmit(featureId: string): Promise<void> {
+  const label = read(formMrLabelAtom).trim()
+  const url = read(formMrUrlAtom).trim()
+  if (!url) {
+    set(feedbackAtom, { tone: 'warning', title: '请输入 MR / PR 链接地址' })
+    return
+  }
+  const res = await runAction(() =>
+    plugin.request('feature.addMrLink', {
+      featureId,
+      label: label || url,
+      url
+    })
+  )
+  if (res) {
+    set(snapshotAtom, res.snapshot)
+    closeActiveView()
+    set(feedbackAtom, { tone: 'success', title: '已添加 MR 链接' })
+  }
+}
+
+async function handleRemoveMrLink(featureId: string, linkId: string): Promise<void> {
+  const res = await runAction(() =>
+    plugin.request('feature.removeMrLink', { featureId, linkId })
+  )
+  if (res) {
+    set(snapshotAtom, res.snapshot)
+  }
+}
+
+async function handleOpenMrLink(url: string): Promise<void> {
+  try {
+    await shell.openExternal(url)
+  } catch (error) {
+    showError('无法打开外部链接', error)
+  }
+}
+
+async function handleArchiveToggle(feature: FeatureGroup): Promise<void> {
+  const nextStatus: FeatureStatus = feature.status === 'archived' ? 'in-progress' : 'archived'
+  const res = await runAction(() =>
+    plugin.request('feature.update', { id: feature.id, status: nextStatus })
+  )
+  if (res) {
+    set(snapshotAtom, res.snapshot)
+    set(feedbackAtom, {
+      tone: 'neutral',
+      title: nextStatus === 'archived' ? `已归档「${feature.name}」` : `已恢复「${feature.name}」`
+    })
+  }
+}
+
+async function handleDeleteFeature(featureId: string): Promise<void> {
+  const res = await runAction(() => plugin.request('feature.delete', { id: featureId }))
+  if (res) {
+    set(confirmDeleteAtom, null)
+    set(snapshotAtom, res.snapshot)
+    set(feedbackAtom, { tone: 'neutral', title: '已删除需求' })
+  }
+}
+
+async function handleJumpWorkspace(workspaceId: string): Promise<void> {
+  await runAction(() => plugin.request('workspace.open', { workspaceId }))
+}
+
+async function handleEnterFocus(featureId: string): Promise<void> {
+  const res = await runAction(() => plugin.request('focus.enter', { featureId }))
+  if (res) {
+    set(snapshotAtom, res.snapshot)
+    if (res.focus) {
+      set(feedbackAtom, {
+        tone: 'accent',
+        title: `已专注「${res.focus.featureName}」，隐藏 ${res.focus.hiddenCount} 个无关仓`
+      })
+    }
+  }
+}
+
+async function handleExitFocus(): Promise<void> {
+  const res = await runAction(() => plugin.request('focus.exit'))
+  if (res) {
+    set(snapshotAtom, res.snapshot)
+    set(feedbackAtom, {
+      tone: 'success',
+      title: `已退出专注模式，恢复 ${res.restoredCount} 个仓库显示状态`
+    })
+  }
+}
+
+async function handleApplyAutoGroup(
+  candidate: AutoGroupCandidate,
+  targetFeatureId?: string
+): Promise<void> {
+  const branchRefs = candidate.branchRefs ?? []
+  const totalCount = candidate.repoCount || candidate.workspaceIds.length + branchRefs.length
+  const res = await runAction(() =>
+    plugin.request('feature.applyAutoGroup', {
+      name: candidate.suggestedName,
+      workspaceIds: candidate.workspaceIds,
+      ...(branchRefs.length > 0 ? { branchRefs } : {}),
+      ...(targetFeatureId ? { targetFeatureId } : {})
+    })
+  )
+  if (res) {
+    set(snapshotAtom, res.snapshot)
+    set(feedbackAtom, {
+      tone: 'success',
+      title: targetFeatureId
+        ? `已将 ${totalCount} 个仓库并入「${res.feature.name}」`
+        : `已自动创建需求「${res.feature.name}」（${totalCount} 仓）`
+    })
+  }
+}
+
+// --- Sub-views ---
+
+function renderProjectPicker(projects: readonly ProjectSnapshot[], busy: boolean) {
+  const gitProjects = projects
+    .filter((p) => p.kind === 'git')
+    .sort((a, b) => a.name.localeCompare(b.name))
+  const filterText = read(formProjectSearchAtom).trim().toLowerCase()
+  const selected = read(formSelectedProjectsAtom)
+  const selectedSet = new Set(selected)
+  const showAll = read(formShowAllProjectsAtom)
+
+  const filtered = filterText
+    ? gitProjects.filter(
+        (p) => p.name.toLowerCase().includes(filterText) || p.path.toLowerCase().includes(filterText)
+      )
+    : gitProjects
+
+  const visibleProjects = showAll ? filtered : filtered.slice(0, MAX_VISIBLE_PROJECTS)
+  const hiddenMoreCount = filtered.length - visibleProjects.length
+
+  return (
+    <Stack gap="xs">
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Text size="xs" weight="medium">
+          选择 Git 仓库（已选 {selected.length} / {gitProjects.length}）
+        </Text>
+        {selected.length > 0 ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={busy}
+            onPress={() => set(formSelectedProjectsAtom, [])}
+          >
+            清空已选
+          </Button>
+        ) : null}
+      </Row>
+      <Input
+        label="筛选 Git 仓库"
+        labelHidden
+        type="search"
+        placeholder="输入关键字筛选仓库..."
+        value={read(formProjectSearchAtom)}
+        disabled={busy}
+        onChange={(v) => set(formProjectSearchAtom, v)}
+      />
+      {filtered.length === 0 ? (
+        <Text size="xs" muted>
+          没有匹配的 Git 仓库
+        </Text>
+      ) : (
+        <Box border radius="sm" padding="xs" gap="xs" maxHeight={200} scroll="y">
+          {visibleProjects.map((project) => (
+            <Checkbox
+              key={project.id}
+              label={project.name}
+              description={project.hostId && project.hostId !== 'local' ? project.hostId : undefined}
+              checked={selectedSet.has(project.id)}
+              disabled={busy}
+              onChange={(checked) => toggleProjectSelection(project.id, checked)}
+            />
+          ))}
+        </Box>
+      )}
+      {hiddenMoreCount > 0 ? (
+        <Button
+          size="xs"
+          variant="ghost"
+          onPress={() => set(formShowAllProjectsAtom, true)}
+        >
+          展开其余 {hiddenMoreCount} 个仓库
+        </Button>
+      ) : null}
+    </Stack>
+  )
+}
+
+function renderActiveView(view: ActiveView, snapshot: DashboardSnapshot, busy: boolean) {
+  if (view.kind === 'none') return null
+
+  if (view.kind === 'auto-group') {
+    const activeFeatures = snapshot.features.filter((f) => f.status !== 'archived')
+    const targetMap = read(autoGroupTargetMapAtom)
+    const featureOptions = activeFeatures.map((f) => ({ value: f.id, label: f.name }))
+
+    return (
+      <Box border="accent" radius="md" padding="sm" gap="sm" background="card">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Heading level={3}>按分支自动归组（{snapshot.autoGroups.length}）</Heading>
+          <Button size="xs" variant="ghost" icon="close" onPress={closeActiveView}>
+            关闭
+          </Button>
+        </Row>
+        {snapshot.autoGroups.length === 0 ? (
+          <Text size="xs" muted>
+            当前没有可归组的未分配特性分支或工作区（主干分支已自动过滤）。
+          </Text>
+        ) : (
+          <Stack gap="xs">
+            {snapshot.autoGroups.map((candidate) => {
+              const localBranches = candidate.localBranches ?? []
+              const repoCount = candidate.repoCount || candidate.workspaces.length + localBranches.length
+              const selectedTarget =
+                targetMap[candidate.key] ||
+                candidate.matchedFeatureId ||
+                featureOptions[0]?.value ||
+                ''
+              const hasMatch = Boolean(candidate.matchedFeatureId && candidate.matchedFeatureName)
+
+              return (
+                <Box key={candidate.key} border radius="sm" padding="xs" gap="xs">
+                  <Row justify="between" align="center" gap="xs" wrap>
+                    <Row gap="xs" align="center" wrap>
+                      <Text size="xs" weight="semibold" truncate>
+                        {candidate.suggestedName}
+                      </Text>
+                      <Badge tone={repoCount >= 2 ? 'accent' : 'neutral'}>{`${repoCount} 仓`}</Badge>
+                      {localBranches.length > 0 ? (
+                        <Badge tone="neutral">{`${localBranches.length} 未检出`}</Badge>
+                      ) : null}
+                      {hasMatch ? (
+                        <Badge tone="success">{`匹配：${candidate.matchedFeatureName}`}</Badge>
+                      ) : null}
+                    </Row>
+                  </Row>
+                  <Row gap="xs" align="center" wrap>
+                    <Code>{candidate.branchDisplay}</Code>
+                  </Row>
+                  {candidate.workspaces.length > 0 ? (
+                    <Text size="xs" muted>
+                      {`工作区：${candidate.workspaces.map((w) => w.projectName).join('、')}`}
+                    </Text>
+                  ) : null}
+                  {localBranches.length > 0 ? (
+                    <Text size="xs" muted>
+                      {`本地分支（未检出）：${localBranches.map((b) => b.projectName).join('、')}`}
+                    </Text>
+                  ) : null}
+                  <Row gap="xs" align="center" wrap>
+                    {hasMatch ? (
+                      <Row gap="xs" align="center" wrap>
+                        <Button
+                          size="xs"
+                          tone="accent"
+                          icon="check"
+                          disabled={busy}
+                          onPress={() =>
+                            handleApplyAutoGroup(candidate, candidate.matchedFeatureId!)
+                          }
+                        >
+                          合并到已有需求
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          icon="add"
+                          disabled={busy}
+                          onPress={() => handleApplyAutoGroup(candidate)}
+                        >
+                          新建需求
+                        </Button>
+                      </Row>
+                    ) : (
+                      <Button
+                        size="xs"
+                        tone="accent"
+                        icon="add"
+                        disabled={busy}
+                        onPress={() => handleApplyAutoGroup(candidate)}
+                      >
+                        一键建需求
+                      </Button>
+                    )}
+                    {featureOptions.length > 0 && !hasMatch ? (
+                      <Row gap="xs" align="center" wrap>
+                        <Select
+                          label={`将 ${candidate.suggestedName} 并入需求`}
+                          labelHidden
+                          value={selectedTarget}
+                          options={featureOptions}
+                          disabled={busy}
+                          onChange={(value) =>
+                            update(autoGroupTargetMapAtom, (prev) => ({
+                              ...prev,
+                              [candidate.key]: value
+                            }))
+                          }
+                        />
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          disabled={busy || !selectedTarget}
+                          onPress={() => handleApplyAutoGroup(candidate, selectedTarget)}
+                        >
+                          并入已有
+                        </Button>
+                      </Row>
+                    ) : null}
+                  </Row>
+                </Box>
+              )
+            })}
+          </Stack>
+        )}
+      </Box>
+    )
+  }
+
+  if (view.kind === 'create-feature') {
+    const withBatch = read(formWithBatchAtom)
+    return (
+      <Box border="accent" radius="md" padding="sm" gap="sm" background="card">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Heading level={3}>新建需求</Heading>
+          <Button size="xs" variant="ghost" icon="close" onPress={closeActiveView}>
+            取消
+          </Button>
+        </Row>
+        <Input
+          label="需求名称"
+          placeholder="例如：订单支付改造"
+          value={read(formNameAtom)}
+          disabled={busy}
+          onChange={(v) => set(formNameAtom, v)}
+        />
+        <Select
+          label="状态"
+          value={read(formStatusAtom)}
+          options={ACTIVE_STATUS_OPTIONS}
+          disabled={busy}
+          onChange={(v) => set(formStatusAtom, v as FeatureStatus)}
+        />
+        <Textarea
+          label="需求备注"
+          placeholder="记录需求背景、联调说明或上线 checklist..."
+          rows={2}
+          value={read(formNotesAtom)}
+          disabled={busy}
+          onChange={(v) => set(formNotesAtom, v)}
+        />
+        <Switch
+          label="同时批量跨仓建分支"
+          checked={withBatch}
+          disabled={busy}
+          onChange={(checked) => set(formWithBatchAtom, checked)}
+        />
+        {withBatch ? (
+          <Stack gap="xs">
+            <Input
+              label="新分支 / Worktree 名称"
+              placeholder="例如：feature/order-pay"
+              value={read(formBranchAtom)}
+              disabled={busy}
+              onChange={(v) => set(formBranchAtom, v)}
+            />
+            <Input
+              label="基础分支（可选）"
+              placeholder="留空则使用仓库默认分支"
+              value={read(formBaseBranchAtom)}
+              disabled={busy}
+              onChange={(v) => set(formBaseBranchAtom, v)}
+            />
+            {renderProjectPicker(snapshot.projects, busy)}
+          </Stack>
+        ) : null}
+        <Row justify="end" gap="xs" wrap>
+          <Button size="xs" variant="ghost" disabled={busy} onPress={closeActiveView}>
+            取消
+          </Button>
+          <Button
+            size="xs"
+            tone="accent"
+            icon="check"
+            disabled={busy}
+            onPress={handleCreateFeatureSubmit}
+          >
+            {withBatch ? '创建并批量建分支' : '创建需求'}
+          </Button>
+        </Row>
+      </Box>
+    )
+  }
+
+  if (view.kind === 'edit-feature') {
+    return (
+      <Box border="accent" radius="md" padding="sm" gap="sm" background="card">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Heading level={3}>编辑需求</Heading>
+          <Button size="xs" variant="ghost" icon="close" onPress={closeActiveView}>
+            取消
+          </Button>
+        </Row>
+        <Input
+          label="需求名称"
+          value={read(formNameAtom)}
+          disabled={busy}
+          onChange={(v) => set(formNameAtom, v)}
+        />
+        <Select
+          label="需求状态"
+          value={read(formStatusAtom)}
+          options={STATUS_OPTIONS}
+          disabled={busy}
+          onChange={(v) => set(formStatusAtom, v as FeatureStatus)}
+        />
+        <Textarea
+          label="需求备注"
+          rows={3}
+          value={read(formNotesAtom)}
+          disabled={busy}
+          onChange={(v) => set(formNotesAtom, v)}
+        />
+        <Row justify="end" gap="xs" wrap>
+          <Button size="xs" variant="ghost" disabled={busy} onPress={closeActiveView}>
+            取消
+          </Button>
+          <Button
+            size="xs"
+            tone="accent"
+            icon="check"
+            disabled={busy}
+            onPress={() => handleEditFeatureSubmit(view.featureId)}
+          >
+            保存修改
+          </Button>
+        </Row>
+      </Box>
+    )
+  }
+
+  if (view.kind === 'batch-create') {
+    const feature = snapshot.features.find((f) => f.id === view.featureId)
+    return (
+      <Box border="accent" radius="md" padding="sm" gap="sm" background="card">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Heading level={3}>批量建分支 · {feature?.name ?? ''}</Heading>
+          <Button size="xs" variant="ghost" icon="close" onPress={closeActiveView}>
+            取消
+          </Button>
+        </Row>
+        <Input
+          label="新分支 / Worktree 名称"
+          placeholder="例如：feature/order-pay"
+          value={read(formBranchAtom)}
+          disabled={busy}
+          onChange={(v) => set(formBranchAtom, v)}
+        />
+        <Input
+          label="基础分支（可选）"
+          placeholder="例如：main 或 release"
+          value={read(formBaseBranchAtom)}
+          disabled={busy}
+          onChange={(v) => set(formBaseBranchAtom, v)}
+        />
+        {renderProjectPicker(snapshot.projects, busy)}
+        <Row justify="end" gap="xs" wrap>
+          <Button size="xs" variant="ghost" disabled={busy} onPress={closeActiveView}>
+            取消
+          </Button>
+          <Button
+            size="xs"
+            tone="accent"
+            icon="branch"
+            disabled={busy}
+            onPress={() => handleBatchCreateSubmit(view.featureId)}
+          >
+            开始批量创建
+          </Button>
+        </Row>
+      </Box>
+    )
+  }
+
+  if (view.kind === 'attach-workspace') {
+    const feature = snapshot.features.find((f) => f.id === view.featureId)
+    const attachedWsSet = new Set(feature?.workspaceIds ?? [])
+    const attachedBranchSet = new Set(
+      (feature?.branchRefs ?? []).map((ref) => branchKey(ref.projectId, ref.branch))
+    )
+    const query = read(formAttachSearchAtom).trim().toLowerCase()
+    const selectedWorkspaces = read(formSelectedWorkspacesAtom)
+    const selectedWsSet = new Set(selectedWorkspaces)
+    const selectedBranches = read(formSelectedBranchRefsAtom)
+    const selectedBranchSet = new Set(selectedBranches)
+
+    const wsCandidates = Object.values(snapshot.workspaces)
+      .filter((ws) => ws.kind === 'worktree' && !attachedWsSet.has(ws.id))
+      .filter((ws) => {
+        if (!query) return true
+        return (
+          ws.projectName.toLowerCase().includes(query) ||
+          (ws.branch ?? '').toLowerCase().includes(query) ||
+          ws.name.toLowerCase().includes(query)
+        )
+      })
+      .sort((a, b) => a.projectName.localeCompare(b.projectName))
+      .slice(0, 25)
+
+    const branchCandidates = (snapshot.localBranches ?? [])
+      .filter((lb) => !lb.checkedOut && !attachedBranchSet.has(branchKey(lb.projectId, lb.branch)))
+      .filter((lb) => {
+        if (!query) return true
+        return (
+          lb.projectName.toLowerCase().includes(query) ||
+          lb.branch.toLowerCase().includes(query)
+        )
+      })
+      .slice(0, 25)
+
+    const totalSelected = selectedWorkspaces.length + selectedBranches.length
+
+    return (
+      <Box border="accent" radius="md" padding="sm" gap="sm" background="card">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Heading level={3}>关联仓 / 分支 · {feature?.name ?? ''}</Heading>
+          <Button size="xs" variant="ghost" icon="close" onPress={closeActiveView}>
+            取消
+          </Button>
+        </Row>
+        <Input
+          label="筛选工作区或本地分支"
+          labelHidden
+          type="search"
+          placeholder="输入仓库名或分支名筛选..."
+          value={read(formAttachSearchAtom)}
+          disabled={busy}
+          onChange={(v) => set(formAttachSearchAtom, v)}
+        />
+        {wsCandidates.length === 0 && branchCandidates.length === 0 ? (
+          <Text size="xs" muted>
+            没有可关联的 Worktree 工作区或未检出本地分支
+          </Text>
+        ) : (
+          <Stack gap="xs">
+            {wsCandidates.length > 0 ? (
+              <Stack gap="xs">
+                <Text size="xs" weight="medium">
+                  已检出 Worktree（{wsCandidates.length}）
+                </Text>
+                <Box border radius="sm" padding="xs" gap="xs" maxHeight={150} scroll="y">
+                  {wsCandidates.map((ws) => (
+                    <Checkbox
+                      key={ws.id}
+                      label={`${ws.projectName} · ${ws.branch || ws.name}`}
+                      checked={selectedWsSet.has(ws.id)}
+                      disabled={busy}
+                      onChange={(checked) => toggleWorkspaceSelection(ws.id, checked)}
+                    />
+                  ))}
+                </Box>
+              </Stack>
+            ) : null}
+            {branchCandidates.length > 0 ? (
+              <Stack gap="xs">
+                <Text size="xs" weight="medium">
+                  未检出本地分支（{branchCandidates.length}）
+                </Text>
+                <Box border radius="sm" padding="xs" gap="xs" maxHeight={150} scroll="y">
+                  {branchCandidates.map((lb) => {
+                    const key = branchKey(lb.projectId, lb.branch)
+                    return (
+                      <Checkbox
+                        key={key}
+                        label={`${lb.projectName} · ${lb.branch}`}
+                        description="本地分支 · 未检出"
+                        checked={selectedBranchSet.has(key)}
+                        disabled={busy}
+                        onChange={(checked) => toggleBranchRefSelection(key, checked)}
+                      />
+                    )
+                  })}
+                </Box>
+              </Stack>
+            ) : null}
+          </Stack>
+        )}
+        <Row justify="end" gap="xs" wrap>
+          <Button size="xs" variant="ghost" disabled={busy} onPress={closeActiveView}>
+            取消
+          </Button>
+          <Button
+            size="xs"
+            tone="accent"
+            icon="check"
+            disabled={busy}
+            onPress={() => handleAttachWorkspacesSubmit(view.featureId)}
+          >
+            {`确认关联（${totalSelected}）`}
+          </Button>
+        </Row>
+      </Box>
+    )
+  }
+
+  if (view.kind === 'launch-agent') {
+    return (
+      <Box border="accent" radius="md" padding="sm" gap="sm" background="card">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Heading level={3}>拉起智能体</Heading>
+          <Button size="xs" variant="ghost" icon="close" onPress={closeActiveView}>
+            取消
+          </Button>
+        </Row>
+        <Row gap="xs" align="center" wrap>
+          <Text size="xs" muted>
+            目标工作区：{view.projectName}
+          </Text>
+          <Code>{view.branch}</Code>
+        </Row>
+        <Select
+          label="选择智能体"
+          value={read(formAgentAtom)}
+          options={AGENT_OPTIONS}
+          disabled={busy}
+          onChange={(v) => set(formAgentAtom, v)}
+        />
+        <Textarea
+          label="初始提示词（可选）"
+          placeholder="输入交给智能体的任务说明，留空则直接打开交互终端..."
+          rows={3}
+          value={read(formPromptAtom)}
+          disabled={busy}
+          onChange={(v) => set(formPromptAtom, v)}
+        />
+        <Row justify="end" gap="xs" wrap>
+          <Button size="xs" variant="ghost" disabled={busy} onPress={closeActiveView}>
+            取消
+          </Button>
+          <Button
+            size="xs"
+            tone="accent"
+            icon="bot"
+            disabled={busy}
+            onPress={() => handleLaunchAgentSubmit(view.workspaceId, view.projectName)}
+          >
+            立即拉起
+          </Button>
+        </Row>
+      </Box>
+    )
+  }
+
+  if (view.kind === 'add-mr') {
+    const feature = snapshot.features.find((f) => f.id === view.featureId)
+    return (
+      <Box border="accent" radius="md" padding="sm" gap="sm" background="card">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Heading level={3}>添加 MR 链接 · {feature?.name ?? ''}</Heading>
+          <Button size="xs" variant="ghost" icon="close" onPress={closeActiveView}>
+            取消
+          </Button>
+        </Row>
+        <Input
+          label="标题（可选）"
+          placeholder="例如：order-service !128"
+          value={read(formMrLabelAtom)}
+          disabled={busy}
+          onChange={(v) => set(formMrLabelAtom, v)}
+        />
+        <Input
+          label="MR / PR 链接"
+          placeholder="https://git.example.com/team/order-service/-/merge_requests/42"
+          value={read(formMrUrlAtom)}
+          disabled={busy}
+          onChange={(v) => set(formMrUrlAtom, v)}
+        />
+        <Row justify="end" gap="xs" wrap>
+          <Button size="xs" variant="ghost" disabled={busy} onPress={closeActiveView}>
+            取消
+          </Button>
+          <Button
+            size="xs"
+            tone="accent"
+            icon="link"
+            disabled={busy}
+            onPress={() => handleAddMrSubmit(view.featureId)}
+          >
+            添加链接
+          </Button>
+        </Row>
+      </Box>
+    )
+  }
+
+  return null
+}
+
+function renderWorkspaceRow(
+  featureId: string,
+  rowKey: string,
+  workspaceId: string,
+  ws: WorkspaceSnapshot | undefined,
+  busy: boolean,
+  options: { detachBranchRefOnly?: FeatureBranchRef; matchingBranchRef?: FeatureBranchRef } = {}
+) {
+  if (!ws) {
+    return (
+      <Box key={rowKey} border radius="sm" padding="xs" background="muted">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Box grow minWidth={0}>
+            <Text size="xs" muted truncate>
+              已离线或移除的工作区 ({workspaceId})
+            </Text>
+          </Box>
+          <IconButton
+            icon="close"
+            size="xs"
+            variant="ghost"
+            label={`移除工作区 ${workspaceId}`}
+            disabled={busy}
+            onPress={() => handleDetachWorkspace(featureId, workspaceId)}
+          />
+        </Row>
+      </Box>
+    )
+  }
+
+  const agentMeta = agentStateMeta(ws.agent.state)
+  const git = ws.git
+
+  return (
+    <Box
+      key={rowKey}
+      border={ws.isFocused ? 'accent' : true}
+      radius="sm"
+      padding="xs"
+      gap="xs"
+      background="muted"
+    >
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Box grow minWidth={0}>
+          <Text size="xs" weight="semibold" truncate>
+            {ws.projectName}
+          </Text>
+        </Box>
+        <Row gap="xs" align="center" wrap>
+          {ws.isFocused ? <Badge tone="accent">当前</Badge> : null}
+          <IconButton
+            icon="close"
+            size="xs"
+            variant="ghost"
+            label={`从需求移除 ${ws.projectName}`}
+            disabled={busy}
+            onPress={() =>
+              options.detachBranchRefOnly
+                ? handleDetachBranchRef(featureId, options.detachBranchRefOnly)
+                : handleDetachWorkspace(featureId, ws.id, options.matchingBranchRef)
+            }
+          />
+        </Row>
+      </Row>
+      <Row gap="xs" align="center" wrap>
+        <Code>{ws.branch || ws.name}</Code>
+      </Row>
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Row gap="xs" align="center" wrap>
+          <Badge tone={agentMeta.tone}>
+            {ws.agent.activeAgentName
+              ? `${ws.agent.activeAgentName}:${agentMeta.label}`
+              : agentMeta.label}
+          </Badge>
+          {git ? (
+            git.error ? (
+              <Badge tone="danger">Git异常</Badge>
+            ) : (
+              <Row gap="xs" align="center" wrap>
+                <Badge tone={git.dirtyCount > 0 ? 'warning' : 'success'}>
+                  {git.dirtyCount > 0 ? `改动 ${git.dirtyCount}` : '干净'}
+                </Badge>
+                {git.ahead !== null && git.ahead > 0 ? (
+                  <Badge tone="accent">{`↑${git.ahead}`}</Badge>
+                ) : null}
+                {git.behind !== null && git.behind > 0 ? (
+                  <Badge tone="warning">{`↓${git.behind}`}</Badge>
+                ) : null}
+              </Row>
+            )
+          ) : null}
+        </Row>
+        <Row gap="xs" align="center" wrap>
+          <Button
+            size="xs"
+            variant="outline"
+            icon="next"
+            disabled={busy}
+            onPress={() => handleJumpWorkspace(ws.id)}
+          >
+            跳转
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="bot"
+            disabled={busy}
+            onPress={() => openLaunchAgentView(ws)}
+          >
+            智能体
+          </Button>
+        </Row>
+      </Row>
+    </Box>
+  )
+}
+
+function renderLocalBranchRow(
+  featureId: string,
+  ref: FeatureBranchRef,
+  localBranch: LocalBranchSnapshot | undefined,
+  project: ProjectSnapshot | undefined,
+  busy: boolean
+) {
+  const key = branchKey(ref.projectId, ref.branch)
+  const projectName = localBranch?.projectName || project?.name || ref.projectId
+  const commitDate = formatCommitDate(localBranch?.lastCommitAt)
+
+  return (
+    <Box key={`ref:${key}`} border radius="sm" padding="xs" gap="xs" background="muted">
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Box grow minWidth={0}>
+          <Text size="xs" weight="semibold" truncate>
+            {projectName}
+          </Text>
+        </Box>
+        <IconButton
+          icon="close"
+          size="xs"
+          variant="ghost"
+          label={`从需求移除 ${projectName} ${ref.branch}`}
+          disabled={busy}
+          onPress={() => handleDetachBranchRef(featureId, ref)}
+        />
+      </Row>
+      <Row gap="xs" align="center" wrap>
+        <Code>{ref.branch}</Code>
+      </Row>
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Row gap="xs" align="center" wrap>
+          <Badge tone="neutral">本地分支 · 未检出</Badge>
+          {commitDate ? (
+            <Text size="xs" muted>
+              提交 {commitDate}
+            </Text>
+          ) : null}
+        </Row>
+        <Row gap="xs" align="center" wrap>
+          <Button
+            size="xs"
+            variant="outline"
+            icon="branch"
+            disabled={busy}
+            onPress={() => handleCheckoutBranch(ref.projectId, ref.branch)}
+          >
+            切分支
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="add"
+            disabled={busy}
+            onPress={() => handleCreateWorktreeFromBranch(featureId, ref.projectId, ref.branch)}
+          >
+            建 Worktree
+          </Button>
+        </Row>
+      </Row>
+    </Box>
+  )
+}
+
+function renderFeatureCard(
+  feature: FeatureGroup,
+  snapshot: DashboardSnapshot,
+  projectById: ReadonlyMap<string, ProjectSnapshot>,
+  localBranchByKey: ReadonlyMap<string, LocalBranchSnapshot>,
+  worktreeByProjectBranch: ReadonlyMap<string, WorkspaceSnapshot>,
+  busy: boolean
+) {
+  const isFocused = snapshot.focus?.featureId === feature.id
+  const meta = statusMeta(feature.status)
+  const confirmingDelete = read(confirmDeleteAtom) === feature.id
+
+  const branchRefs = feature.branchRefs ?? []
+  const branchRefByKey = new Map<string, FeatureBranchRef>()
+  for (const ref of branchRefs) {
+    branchRefByKey.set(branchKey(ref.projectId, ref.branch), ref)
+  }
+
+  const renderedWorkspaceIds = new Set<string>(feature.workspaceIds)
+  const extraBranchRows: {
+    ref: FeatureBranchRef
+    matchedWs: WorkspaceSnapshot | undefined
+  }[] = []
+
+  let unCheckedOutCount = 0
+  for (const ref of branchRefs) {
+    const key = branchKey(ref.projectId, ref.branch)
+    const matchedWs = worktreeByProjectBranch.get(key)
+    if (matchedWs && renderedWorkspaceIds.has(matchedWs.id)) {
+      continue
+    }
+    if (!matchedWs) {
+      unCheckedOutCount += 1
+    }
+    extraBranchRows.push({ ref, matchedWs })
+  }
+
+  const totalItemCount = feature.workspaceIds.length + extraBranchRows.length
+
+  return (
+    <Box
+      key={feature.id}
+      border={isFocused ? 'accent' : true}
+      radius="md"
+      padding="sm"
+      gap="xs"
+      background="card"
+    >
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Box grow minWidth={0}>
+          <Text weight="semibold" truncate>
+            {feature.name}
+          </Text>
+        </Box>
+        <Row gap="xs" align="center" wrap>
+          {feature.status !== 'archived' ? (
+            isFocused ? (
+              <Button
+                size="xs"
+                variant="outline"
+                tone="accent"
+                icon="close"
+                disabled={busy}
+                onPress={handleExitFocus}
+              >
+                退出专注
+              </Button>
+            ) : (
+              <Button
+                size="xs"
+                variant="outline"
+                icon="filter"
+                disabled={busy || totalItemCount === 0}
+                onPress={() => handleEnterFocus(feature.id)}
+              >
+                专注
+              </Button>
+            )
+          ) : null}
+        </Row>
+      </Row>
+
+      <Row gap="xs" align="center" wrap>
+        <Badge tone={meta.tone}>{meta.label}</Badge>
+        <Badge>{totalItemCount} 仓</Badge>
+        {unCheckedOutCount > 0 ? <Badge tone="neutral">{unCheckedOutCount} 未检出</Badge> : null}
+        {isFocused ? <Badge tone="accent">专注中</Badge> : null}
+      </Row>
+
+      {feature.notes ? (
+        <Text size="xs" muted>
+          {feature.notes}
+        </Text>
+      ) : null}
+
+      {feature.mrLinks.length > 0 ? (
+        <Row gap="xs" align="center" wrap>
+          {feature.mrLinks.map((link) => (
+            <Row key={link.id} gap="none" align="center" wrap>
+              <Button
+                size="xs"
+                variant="ghost"
+                tone="accent"
+                icon="open-external"
+                onPress={() => handleOpenMrLink(link.url)}
+              >
+                {link.label}
+              </Button>
+              <IconButton
+                icon="close"
+                size="xs"
+                variant="ghost"
+                label={`删除链接 ${link.label}`}
+                disabled={busy}
+                onPress={() => handleRemoveMrLink(feature.id, link.id)}
+              />
+            </Row>
+          ))}
+        </Row>
+      ) : null}
+
+      <Stack gap="xs">
+        {totalItemCount === 0 ? (
+          <Text size="xs" muted>
+            暂未关联仓库工作区或分支，点击下方「关联仓」或「批量建分支」添加。
+          </Text>
+        ) : (
+          <Stack gap="xs">
+            {feature.workspaceIds.map((wsId) => {
+              const ws = snapshot.workspaces[wsId]
+              const matchingRef =
+                ws?.projectId && ws.branch
+                  ? branchRefByKey.get(branchKey(ws.projectId, ws.branch))
+                  : undefined
+              return renderWorkspaceRow(feature.id, `ws:${wsId}`, wsId, ws, busy, {
+                matchingBranchRef: matchingRef
+              })
+            })}
+            {extraBranchRows.map(({ ref, matchedWs }) => {
+              const key = branchKey(ref.projectId, ref.branch)
+              if (matchedWs) {
+                return renderWorkspaceRow(
+                  feature.id,
+                  `ref-ws:${key}`,
+                  matchedWs.id,
+                  matchedWs,
+                  busy,
+                  { detachBranchRefOnly: ref }
+                )
+              }
+              return renderLocalBranchRow(
+                feature.id,
+                ref,
+                localBranchByKey.get(key),
+                projectById.get(ref.projectId),
+                busy
+              )
+            })}
+          </Stack>
+        )}
+      </Stack>
+
+      <Separator />
+
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Row gap="xs" wrap>
+          {feature.status !== 'archived' ? (
+            <Row gap="xs" wrap>
+              <Button
+                size="xs"
+                variant="ghost"
+                icon="branch"
+                disabled={busy}
+                onPress={() => openBatchCreateView(feature.id)}
+              >
+                批量建分支
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                icon="add"
+                disabled={busy}
+                onPress={() => openAttachWorkspaceView(feature.id)}
+              >
+                关联仓
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                icon="link"
+                disabled={busy}
+                onPress={() => openAddMrView(feature.id)}
+              >
+                MR
+              </Button>
+            </Row>
+          ) : null}
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="edit"
+            disabled={busy}
+            onPress={() => openEditFeatureView(feature)}
+          >
+            编辑
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={busy}
+            onPress={() => handleArchiveToggle(feature)}
+          >
+            {feature.status === 'archived' ? '取消归档' : '归档'}
+          </Button>
+        </Row>
+
+        {confirmingDelete ? (
+          <Row gap="xs" wrap>
+            <Button
+              size="xs"
+              tone="danger"
+              disabled={busy}
+              onPress={() => handleDeleteFeature(feature.id)}
+            >
+              确认删除
+            </Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={busy}
+              onPress={() => set(confirmDeleteAtom, null)}
+            >
+              取消
+            </Button>
+          </Row>
+        ) : (
+          <IconButton
+            icon="delete"
+            size="xs"
+            variant="ghost"
+            tone="danger"
+            label={`删除需求 ${feature.name}`}
+            disabled={busy}
+            onPress={() => set(confirmDeleteAtom, feature.id)}
+          />
+        )}
+      </Row>
+    </Box>
+  )
+}
+
+function renderFeatureList(
+  features: readonly FeatureGroup[],
+  snapshot: DashboardSnapshot,
+  projectById: ReadonlyMap<string, ProjectSnapshot>,
+  localBranchByKey: ReadonlyMap<string, LocalBranchSnapshot>,
+  worktreeByProjectBranch: ReadonlyMap<string, WorkspaceSnapshot>,
+  tab: 'active' | 'archived',
+  busy: boolean
+) {
+  if (features.length === 0) {
+    const hasSearch = read(searchAtom).trim().length > 0
+    return (
+      <EmptyState
+        icon="layers"
+        title={
+          hasSearch
+            ? '没有匹配的需求'
+            : tab === 'active'
+              ? '还没有进行中的需求'
+              : '暂无已归档需求'
+        }
+        description={
+          hasSearch
+            ? '尝试换个关键词搜索需求名、仓库或分支。'
+            : tab === 'active'
+              ? '你可以新建需求、批量跨仓建分支，或通过「自动归组」一键聚合现有分支。'
+              : '归档后的需求会保存在这里，随时可以恢复。'
+        }
+      >
+        {!hasSearch && tab === 'active' ? (
+          <Row gap="xs" wrap>
+            <Button size="xs" tone="accent" icon="add" onPress={openCreateFeatureView}>
+              新建需求
+            </Button>
+            {snapshot.autoGroups.length > 0 ? (
+              <Button size="xs" variant="outline" icon="branch" onPress={toggleAutoGroupView}>
+                按分支自动归组 ({snapshot.autoGroups.length})
+              </Button>
+            ) : null}
+          </Row>
+        ) : null}
+      </EmptyState>
+    )
+  }
+
+  return (
+    <Stack gap="sm">
+      {features.map((feature) =>
+        renderFeatureCard(
+          feature,
+          snapshot,
+          projectById,
+          localBranchByKey,
+          worktreeByProjectBranch,
+          busy
+        )
+      )}
+    </Stack>
+  )
+}
+
+// --- Panel Lifecycle ---
+export function setup(ctx: PanelContext): void {
+  ctx.subscriptions.push(
+    plugin.on('hub.updated', (next) => {
+      set(snapshotAtom, next)
+      set(loadingAtom, false)
+    })
+  )
+  void refreshSnapshot(true)
+}
+
+export default function Panel() {
+  const snapshot = read(snapshotAtom)
+  const loading = read(loadingAtom)
+  const busy = read(busyAtom)
+  const search = read(searchAtom)
+  const currentTab = read(tabAtom)
+  const activeView = read(activeViewAtom)
+  const feedback = read(feedbackAtom)
+
+  const autoGroupCount = snapshot?.autoGroups.length ?? 0
+
+  const projectById = new Map<string, ProjectSnapshot>()
+  const localBranchByKey = new Map<string, LocalBranchSnapshot>()
+  const worktreeByProjectBranch = new Map<string, WorkspaceSnapshot>()
+
+  if (snapshot) {
+    for (const p of snapshot.projects) {
+      projectById.set(p.id, p)
+    }
+    for (const lb of snapshot.localBranches ?? []) {
+      localBranchByKey.set(lb.key, lb)
+    }
+    for (const ws of Object.values(snapshot.workspaces)) {
+      if (ws.kind === 'worktree' && ws.projectId && ws.branch) {
+        const key = branchKey(ws.projectId, ws.branch)
+        if (!worktreeByProjectBranch.has(key)) {
+          worktreeByProjectBranch.set(key, ws)
+        }
+      }
+    }
+  }
+
+  const allActiveFeatures = (snapshot?.features ?? []).filter((f) => f.status !== 'archived')
+  const allArchivedFeatures = (snapshot?.features ?? []).filter((f) => f.status === 'archived')
+
+  const filteredActive = snapshot
+    ? allActiveFeatures.filter((f) => matchesSearch(f, search, snapshot.workspaces, projectById))
+    : []
+  const filteredArchived = snapshot
+    ? allArchivedFeatures.filter((f) => matchesSearch(f, search, snapshot.workspaces, projectById))
+    : []
+
+  return (
+    <Stack gap="sm">
+      <Stack gap="xs">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Heading level={2}>跨项目需求管家</Heading>
+          <IconButton
+            icon="refresh"
+            size="xs"
+            variant="ghost"
+            label="刷新状态"
+            disabled={busy}
+            onPress={() => refreshSnapshot(true)}
+          />
+        </Row>
+        <Row gap="xs" align="center" wrap>
+          <Button
+            size="xs"
+            tone="accent"
+            icon="add"
+            disabled={busy}
+            onPress={openCreateFeatureView}
+          >
+            新建
+          </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            icon="branch"
+            disabled={busy}
+            onPress={toggleAutoGroupView}
+          >
+            {autoGroupCount > 0 ? `自动归组 (${autoGroupCount})` : '自动归组'}
+          </Button>
+        </Row>
+      </Stack>
+
+      {snapshot?.focus ? (
+        <Callout
+          tone="accent"
+          icon="filter"
+          title={`当前专注：${snapshot.focus.featureName}（已隐藏 ${snapshot.focus.hiddenCount} 个无关仓）`}
+        >
+          <Row justify="between" align="center" gap="xs" wrap>
+            <Text size="xs">
+              左侧栏仅展示当前需求关联仓（共 {snapshot.focus.totalGitProjects} 个 Git 仓）
+            </Text>
+            <Button
+              size="xs"
+              variant="outline"
+              tone="accent"
+              icon="close"
+              disabled={busy}
+              onPress={handleExitFocus}
+            >
+              恢复
+            </Button>
+          </Row>
+        </Callout>
+      ) : null}
+
+      {feedback ? (
+        <Callout tone={feedback.tone} title={feedback.title}>
+          <Stack gap="xs">
+            {feedback.details?.map((line, index) => (
+              <Text key={index} size="xs">
+                {line}
+              </Text>
+            ))}
+            <Row justify="end">
+              <Button
+                size="xs"
+                variant="ghost"
+                onPress={() => set(feedbackAtom, null)}
+              >
+                关闭提示
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : null}
+
+      {snapshot ? renderActiveView(activeView, snapshot, busy) : null}
+
+      <Input
+        label="搜索需求或仓库"
+        labelHidden
+        type="search"
+        placeholder="搜索需求名、备注、仓库名或分支..."
+        value={search}
+        onChange={(v) => set(searchAtom, v)}
+      />
+
+      {loading && !snapshot ? (
+        <Skeleton shape="block" lines={5} label="正在加载跨项目需求..." />
+      ) : snapshot ? (
+        <Tabs
+          label="需求状态分组"
+          value={currentTab}
+          onChange={(value) => set(tabAtom, value === 'archived' ? 'archived' : 'active')}
+        >
+          <Tab value="active" label={`进行中 (${allActiveFeatures.length})`}>
+            {renderFeatureList(
+              filteredActive,
+              snapshot,
+              projectById,
+              localBranchByKey,
+              worktreeByProjectBranch,
+              'active',
+              busy
+            )}
+          </Tab>
+          <Tab value="archived" label={`已归档 (${allArchivedFeatures.length})`}>
+            {renderFeatureList(
+              filteredArchived,
+              snapshot,
+              projectById,
+              localBranchByKey,
+              worktreeByProjectBranch,
+              'archived',
+              busy
+            )}
+          </Tab>
+        </Tabs>
+      ) : (
+        <EmptyState
+          icon="warning"
+          title="暂时无法加载需求数据"
+          description="请点击刷新重试。"
+        >
+          <Button size="xs" icon="refresh" onPress={() => refreshSnapshot(true)}>
+            重新加载
+          </Button>
+        </EmptyState>
+      )}
+    </Stack>
+  )
+}

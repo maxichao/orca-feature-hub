@@ -1,0 +1,288 @@
+// Shared panel <-> worker protocol and domain types for 跨项目需求管家 (local.feature-hub).
+
+export type FeatureStatus = 'in-progress' | 'testing' | 'merging' | 'archived'
+
+export type MrLink = {
+  id: string
+  label: string
+  url: string
+}
+
+export type FeatureBranchRef = {
+  projectId: string
+  branch: string
+}
+
+export type FeatureGroup = {
+  id: string
+  name: string
+  status: FeatureStatus
+  notes: string
+  mrLinks: MrLink[]
+  workspaceIds: string[]
+  branchRefs: FeatureBranchRef[]
+  createdAt: number
+  updatedAt: number
+}
+
+export type FocusProjectSnapshot = {
+  hostId?: string | null
+  hidden: boolean
+}
+
+export type FocusState = {
+  featureId: string
+  snapshot: Record<string, FocusProjectSnapshot>
+}
+
+export type FeatureHubStoredState = {
+  version: 1
+  features: FeatureGroup[]
+  focus: FocusState | null
+}
+
+export type GitRepoStatus = {
+  dirtyCount: number
+  ahead: number | null
+  behind: number | null
+  error: string | null
+}
+
+export type AgentState = 'working' | 'permission' | 'done' | 'active' | 'inactive'
+
+export type AgentSummary = {
+  state: AgentState
+  unread: boolean
+  terminalCount: number
+  lastActivityAt: number | null
+  activeAgentName: string | null
+  activeAgentTitle: string | null
+}
+
+export type WorkspaceSnapshot = {
+  id: string
+  kind: 'worktree' | 'folder'
+  name: string
+  projectId: string | null
+  projectName: string
+  path: string
+  branch: string | null
+  hostId: string | null
+  git: GitRepoStatus | null
+  agent: AgentSummary
+  isFocused: boolean
+}
+
+export type ProjectSnapshot = {
+  id: string
+  name: string
+  kind: 'git' | 'folder'
+  hostId: string | null
+  path: string
+  hidden: boolean
+}
+
+export type LocalBranchSnapshot = {
+  key: string
+  projectId: string
+  projectName: string
+  hostId: string | null
+  repoPath: string
+  branch: string
+  lastCommitAt: number | null
+  checkedOut: boolean
+  workspaceId: string | null
+  mainWorkspaceId: string | null
+}
+
+export type AutoGroupWorkspaceRef = {
+  id: string
+  projectId: string | null
+  projectName: string
+  branch: string
+  path: string
+  lastActivityAt: number | null
+}
+
+export type AutoGroupBranchRef = {
+  projectId: string
+  projectName: string
+  branch: string
+  repoPath: string
+  lastCommitAt: number | null
+}
+
+export type AutoGroupCandidate = {
+  key: string
+  suggestedName: string
+  branchDisplay: string
+  repoCount: number
+  latestActivityAt: number | null
+  workspaceIds: string[]
+  workspaces: AutoGroupWorkspaceRef[]
+  branchRefs: FeatureBranchRef[]
+  localBranches: AutoGroupBranchRef[]
+  matchedFeatureId: string | null
+  matchedFeatureName: string | null
+}
+
+export type FocusSummary = {
+  featureId: string
+  featureName: string
+  hiddenCount: number
+  totalGitProjects: number
+}
+
+export type DashboardSnapshot = {
+  features: FeatureGroup[]
+  workspaces: Record<string, WorkspaceSnapshot>
+  unassignedWorkspaces: WorkspaceSnapshot[]
+  localBranches: LocalBranchSnapshot[]
+  projects: ProjectSnapshot[]
+  autoGroups: AutoGroupCandidate[]
+  focus: FocusSummary | null
+  focusedWorkspaceId: string | null
+  updatedAt: number
+}
+
+export type BatchCreateRepoResult = {
+  projectId: string
+  projectName: string
+  ok: boolean
+  workspaceId?: string
+  error?: string
+}
+
+export type BatchCreateResult = {
+  feature: FeatureGroup
+  results: BatchCreateRepoResult[]
+  snapshot: DashboardSnapshot
+}
+
+export type BranchCheckoutResult = {
+  ok: boolean
+  dirtyCount?: number
+  openedWorkspaceId: string | null
+  message: string
+  snapshot: DashboardSnapshot
+}
+
+export type BranchCreateWorktreeResult = {
+  workspaceId: string
+  feature: FeatureGroup
+  snapshot: DashboardSnapshot
+}
+
+export type LaunchAgentInput = {
+  workspaceId: string
+  agent: string
+  prompt?: string
+}
+
+declare module 'orca' {
+  interface PluginRequests {
+    'hub.snapshot': {
+      input?: { refreshGit?: boolean }
+      output: DashboardSnapshot
+    }
+    'feature.create': {
+      input: {
+        name: string
+        status?: FeatureStatus
+        notes?: string
+        workspaceIds?: string[]
+        branchRefs?: FeatureBranchRef[]
+        mrLinks?: { label: string; url: string }[]
+      }
+      output: { feature: FeatureGroup; snapshot: DashboardSnapshot }
+    }
+    'feature.update': {
+      input: {
+        id: string
+        name?: string
+        status?: FeatureStatus
+        notes?: string
+      }
+      output: { feature: FeatureGroup; snapshot: DashboardSnapshot }
+    }
+    'feature.delete': {
+      input: { id: string }
+      output: { deleted: boolean; snapshot: DashboardSnapshot }
+    }
+    'feature.attachWorkspaces': {
+      input: {
+        featureId: string
+        workspaceIds?: string[]
+        branchRefs?: FeatureBranchRef[]
+      }
+      output: { feature: FeatureGroup; snapshot: DashboardSnapshot }
+    }
+    'feature.detachWorkspace': {
+      input: { featureId: string; workspaceId: string }
+      output: { feature: FeatureGroup; snapshot: DashboardSnapshot }
+    }
+    'feature.detachBranchRef': {
+      input: { featureId: string; projectId: string; branch: string }
+      output: { feature: FeatureGroup; snapshot: DashboardSnapshot }
+    }
+    'feature.addMrLink': {
+      input: { featureId: string; label: string; url: string }
+      output: { feature: FeatureGroup; snapshot: DashboardSnapshot }
+    }
+    'feature.removeMrLink': {
+      input: { featureId: string; linkId: string }
+      output: { feature: FeatureGroup; snapshot: DashboardSnapshot }
+    }
+    'feature.applyAutoGroup': {
+      input: {
+        name: string
+        workspaceIds?: string[]
+        branchRefs?: FeatureBranchRef[]
+        targetFeatureId?: string
+      }
+      output: { feature: FeatureGroup; snapshot: DashboardSnapshot }
+    }
+    'branch.checkout': {
+      input: { projectId: string; branch: string }
+      output: BranchCheckoutResult
+    }
+    'branch.createWorktree': {
+      input: {
+        featureId: string
+        projectId: string
+        branch: string
+        name?: string
+      }
+      output: BranchCreateWorktreeResult
+    }
+    'workspace.open': {
+      input: { workspaceId: string }
+      output: { opened: boolean }
+    }
+    'agent.launch': {
+      input: LaunchAgentInput
+      output: { terminalId: string }
+    }
+    'feature.batchCreateWorktrees': {
+      input: {
+        featureId?: string
+        featureName?: string
+        branchName: string
+        baseBranch?: string
+        projectIds: string[]
+      }
+      output: BatchCreateResult
+    }
+    'focus.enter': {
+      input: { featureId: string }
+      output: { focus: FocusSummary | null; snapshot: DashboardSnapshot }
+    }
+    'focus.exit': {
+      output: { restoredCount: number; snapshot: DashboardSnapshot }
+    }
+  }
+
+  interface PluginPanelEvents {
+    'hub.updated': DashboardSnapshot
+  }
+}

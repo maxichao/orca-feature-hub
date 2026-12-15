@@ -1,0 +1,48 @@
+{
+  "manifestVersion": 2,
+  "id": "feature-hub",
+  "name": "跨项目需求管家",
+  "version": "0.1.0",
+  "description": "按需求维度组织多仓库 Worktree，支持按分支自动归组、Git 与智能体实时状态监控、批量跨仓建分支与左侧栏专注模式。",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "feature-hub",
+        "title": "跨项目需求管家",
+        "icon": "layers",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "focus-status",
+        "text": "",
+        "icon": "filter",
+        "tone": "accent",
+        "tooltip": "跨项目需求管家 · 专注模式",
+        "alignment": "right"
+      }
+    ],
+    "events": [
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" },
+      { "on": "workspace.changed" },
+      { "on": "agent.status.changed" }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "workspace:create" },
+    { "kind": "agent:read" },
+    { "kind": "agent:launch" },
+    { "kind": "storage:own" }
+  ]
+}

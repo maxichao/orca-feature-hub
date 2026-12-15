@@ -1,0 +1,532 @@
+// Unit tests for the components panel UI (src/panel.tsx) using Orca's real panel runtime.
+import { assert, describe, mockHost, mount, test } from 'orca/testing'
+import * as panel from './panel'
+import type { DashboardSnapshot, FeatureGroup } from './protocol'
+
+function buildMockSnapshot(overrides: Partial<DashboardSnapshot> = {}): DashboardSnapshot {
+  const feat1: FeatureGroup = {
+    id: 'feat-1',
+    name: '订单支付改造',
+    status: 'in-progress',
+    notes: '先发支付服务再发订单服务',
+    mrLinks: [
+      {
+        id: 'mr-1',
+        label: 'order-service !42',
+        url: 'https://git.example.com/team/order-service/-/merge_requests/42'
+      }
+    ],
+    workspaceIds: ['ws-order', 'ws-pay'],
+    branchRefs: [],
+    createdAt: 1700000000000,
+    updatedAt: 1700000000000
+  }
+  const featArchived: FeatureGroup = {
+    id: 'feat-old',
+    name: '历史归档需求',
+    status: 'archived',
+    notes: '已上线',
+    mrLinks: [],
+    workspaceIds: [],
+    branchRefs: [],
+    createdAt: 1690000000000,
+    updatedAt: 1690000000000
+  }
+
+  return {
+    features: [feat1, featArchived],
+    workspaces: {
+      'ws-order': {
+        id: 'ws-order',
+        kind: 'worktree',
+        name: 'order-pay',
+        projectId: 'p-order',
+        projectName: 'order-service',
+        path: '/repos/order-wt',
+        branch: 'feature/order-pay',
+        hostId: 'local',
+        git: { dirtyCount: 3, ahead: 2, behind: 1, error: null },
+        agent: {
+          state: 'working',
+          unread: false,
+          terminalCount: 1,
+          lastActivityAt: 1700000000000,
+          activeAgentName: 'antigravity',
+          activeAgentTitle: 'Antigravity'
+        },
+        isFocused: true
+      },
+      'ws-pay': {
+        id: 'ws-pay',
+        kind: 'worktree',
+        name: 'order-pay',
+        projectId: 'p-pay',
+        projectName: 'payment-service',
+        path: '/repos/pay-wt',
+        branch: 'feature/order-pay',
+        hostId: 'local',
+        git: { dirtyCount: 0, ahead: 0, behind: 0, error: null },
+        agent: {
+          state: 'done',
+          unread: false,
+          terminalCount: 1,
+          lastActivityAt: 1700000000000,
+          activeAgentName: null,
+          activeAgentTitle: null
+        },
+        isFocused: false
+      }
+    },
+    unassignedWorkspaces: [],
+    localBranches: [
+      {
+        key: 'p-gateway::feature_alice_国际支付优化',
+        projectId: 'p-gateway',
+        projectName: 'gateway-api',
+        hostId: 'local',
+        repoPath: '/repos/gateway-api',
+        branch: 'feature_alice_国际支付优化',
+        lastCommitAt: 1700002000000,
+        checkedOut: false,
+        workspaceId: null,
+        mainWorkspaceId: 'ws-gateway-main'
+      }
+    ],
+    projects: [
+      { id: 'p-order', name: 'order-service', kind: 'git', hostId: 'local', path: '/repos/order', hidden: false },
+      { id: 'p-pay', name: 'payment-service', kind: 'git', hostId: 'local', path: '/repos/pay', hidden: false },
+      { id: 'p-web', name: 'user-web', kind: 'git', hostId: 'local', path: '/repos/web', hidden: false },
+      { id: 'p-gateway', name: 'gateway-api', kind: 'git', hostId: 'local', path: '/repos/gateway-api', hidden: false },
+      { id: 'p-bots', name: 'Bots', kind: 'folder', hostId: 'local', path: '/repos/bots', hidden: false }
+    ],
+    autoGroups: [
+      {
+        key: 'coupon-v2',
+        suggestedName: 'coupon-v2',
+        branchDisplay: 'feat/coupon-v2',
+        repoCount: 2,
+        latestActivityAt: 1700001000000,
+        workspaceIds: ['ws-web-1', 'ws-mkt-1'],
+        workspaces: [
+          {
+            id: 'ws-web-1',
+            projectId: 'p-web',
+            projectName: 'user-web',
+            branch: 'feat/coupon-v2',
+            path: '/repos/web-wt',
+            lastActivityAt: 1700001000000
+          },
+          {
+            id: 'ws-mkt-1',
+            projectId: 'p-mkt',
+            projectName: 'marketing-svc',
+            branch: 'feat/coupon-v2',
+            path: '/repos/mkt-wt',
+            lastActivityAt: 1700000900000
+          }
+        ],
+        branchRefs: [],
+        localBranches: [],
+        matchedFeatureId: null,
+        matchedFeatureName: null
+      }
+    ],
+    focus: null,
+    focusedWorkspaceId: 'ws-order',
+    updatedAt: 1700000000000,
+    ...overrides
+  }
+}
+
+describe('panel UI', () => {
+  test('renders features, git/agent badges, search, tabs, and opens MR link via shell.openExternal', async () => {
+    const snap = buildMockSnapshot()
+    const host = mockHost({
+      requests: {
+        'hub.snapshot': () => snap
+      }
+    })
+
+    const view = await mount(panel, { host })
+
+    assert.ok(view.find({ text: '订单支付改造' }))
+    assert.ok(view.find({ text: 'order-service' }))
+    assert.ok(view.find({ text: '改动 3' }))
+    assert.ok(view.find({ text: '↑2' }))
+    assert.ok(view.find({ text: '↓1' }))
+    assert.ok(view.find({ text: 'antigravity:运行中' }))
+    assert.ok(view.find({ text: '干净' }))
+
+    // Pressing MR button opens external URL with a valid user gesture
+    await view.press({ text: 'order-service !42' })
+    assert.deepEqual(host.callsOf('shell.openExternal'), [
+      { url: 'https://git.example.com/team/order-service/-/merge_requests/42' }
+    ])
+
+    // Search filters by repo / branch
+    await view.type({ label: '搜索需求或仓库' }, '不存在的关键词', { replace: true })
+    assert.ok(view.find({ label: '没有匹配的需求' }))
+
+    await view.type({ label: '搜索需求或仓库' }, 'payment-service', { replace: true })
+    assert.ok(view.find({ text: '订单支付改造' }))
+
+    // Clear search and switch to archived tab
+    await view.type({ label: '搜索需求或仓库' }, '', { replace: true })
+    await view.select({ label: '需求状态分组' }, 'archived')
+    assert.ok(view.find({ text: '历史归档需求' }))
+
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.warnings, [])
+    assert.deepEqual(view.refusals, [])
+    await view.unmount()
+  })
+
+  test('renders un-checked-out local branch rows with safe checkout and create-worktree actions', async () => {
+    const checkoutCalls: unknown[] = []
+    const createWtCalls: unknown[] = []
+    let checkoutAttempt = 0
+
+    let snap = buildMockSnapshot({
+      features: [
+        {
+          id: 'feat-intl',
+          name: '国际支付优化',
+          status: 'in-progress',
+          notes: '跨 order-service 与 gateway-api',
+          mrLinks: [],
+          workspaceIds: ['ws-order'],
+          branchRefs: [
+            { projectId: 'p-gateway', branch: 'feature_alice_国际支付优化' }
+          ],
+          createdAt: 1700000000000,
+          updatedAt: 1700000000000
+        }
+      ]
+    })
+
+    const host = mockHost({
+      requests: {
+        'hub.snapshot': () => snap,
+        'branch.checkout': (input) => {
+          checkoutCalls.push(input)
+          checkoutAttempt += 1
+          if (checkoutAttempt === 1) {
+            return {
+              ok: false,
+              dirtyCount: 2,
+              openedWorkspaceId: null,
+              message: '仓库主目录有 2 个未提交改动，已取消切换以防冲突；请先提交/暂存，或改用「建 Worktree」',
+              snapshot: snap
+            }
+          }
+          return {
+            ok: true,
+            openedWorkspaceId: 'ws-gateway-main',
+            message: '已切换 gateway-api 到 feature_alice_国际支付优化 并打开工作区',
+            snapshot: snap
+          }
+        },
+        'branch.createWorktree': (input) => {
+          createWtCalls.push(input)
+          return {
+            workspaceId: 'ws-gateway-new',
+            feature: snap.features[0],
+            snapshot: snap
+          }
+        }
+      }
+    })
+
+    const view = await mount(panel, { host })
+
+    assert.ok(view.find({ text: 'gateway-api' }))
+    assert.ok(view.find({ text: 'feature_alice_国际支付优化' }))
+    assert.ok(view.find({ text: '本地分支 · 未检出' }))
+
+    // 1st click: dirty repo refusal shows clear warning callout
+    await view.press({ text: '切分支' })
+    assert.ok(view.find({ text: /2 个未提交改动/ }))
+
+    // 2nd click: clean checkout succeeds
+    await view.press({ text: '切分支' })
+    assert.ok(view.find({ text: /已切换 gateway-api/ }))
+    assert.equal(checkoutCalls.length, 2)
+
+    // Create isolated worktree
+    await view.press({ text: '建 Worktree' })
+    assert.deepEqual(createWtCalls, [
+      {
+        featureId: 'feat-intl',
+        projectId: 'p-gateway',
+        branch: 'feature_alice_国际支付优化'
+      }
+    ])
+
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.warnings, [])
+    assert.deepEqual(view.refusals, [])
+    await view.unmount()
+  })
+
+  test('supports auto-group matching existing feature, manual attach of local branch, and batch create', async () => {
+    const appliedAutoGroups: unknown[] = []
+    let attachInput: unknown = null
+    let batchInput: unknown = null
+
+    let snap = buildMockSnapshot({
+      autoGroups: [
+        {
+          key: 'order-pay',
+          suggestedName: 'order-pay',
+          branchDisplay: 'feature_alice_order-pay',
+          repoCount: 1,
+          latestActivityAt: 1700002000000,
+          workspaceIds: [],
+          workspaces: [],
+          branchRefs: [{ projectId: 'p-gateway', branch: 'feature_alice_order-pay' }],
+          localBranches: [
+            {
+              projectId: 'p-gateway',
+              projectName: 'gateway-api',
+              branch: 'feature_alice_order-pay',
+              repoPath: '/repos/gateway-api',
+              lastCommitAt: 1700002000000
+            }
+          ],
+          matchedFeatureId: 'feat-1',
+          matchedFeatureName: '订单支付改造'
+        }
+      ]
+    })
+
+    const host = mockHost({
+      requests: {
+        'hub.snapshot': () => snap,
+        'feature.applyAutoGroup': (input) => {
+          appliedAutoGroups.push(input)
+          snap = { ...snap, autoGroups: [] }
+          return { feature: snap.features[0], snapshot: snap }
+        },
+        'feature.attachWorkspaces': (input) => {
+          attachInput = input
+          return { feature: snap.features[0], snapshot: snap }
+        },
+        'feature.batchCreateWorktrees': (input) => {
+          batchInput = input
+          return {
+            feature: snap.features[0],
+            results: [
+              { projectId: 'p-order', projectName: 'order-service', ok: true, workspaceId: 'ws-new-1' },
+              { projectId: 'p-web', projectName: 'user-web', ok: false, error: 'git worktree failed' }
+            ],
+            snapshot: snap
+          }
+        }
+      }
+    })
+
+    const view = await mount(panel, { host })
+
+    // Open auto-group view & merge matched local branch into existing feature in 1 click
+    await view.press({ text: '自动归组 (1)' })
+    assert.ok(view.find({ text: /匹配：订单支付改造/ }))
+    await view.press({ text: '合并到已有需求' })
+    assert.deepEqual(appliedAutoGroups, [
+      {
+        name: 'order-pay',
+        workspaceIds: [],
+        branchRefs: [{ projectId: 'p-gateway', branch: 'feature_alice_order-pay' }],
+        targetFeatureId: 'feat-1'
+      }
+    ])
+
+    // Close auto-group view and manually attach an un-checked-out local branch
+    await view.press({ text: '关闭' })
+    await view.press({ text: '关联仓' })
+    await view.toggle({ label: 'gateway-api · feature_alice_国际支付优化' })
+    await view.press({ text: '确认关联（1）' })
+    assert.deepEqual(attachInput, {
+      featureId: 'feat-1',
+      branchRefs: [{ projectId: 'p-gateway', branch: 'feature_alice_国际支付优化' }]
+    })
+
+    // Batch create on a feature
+    const batchButtons = view.findAll({ type: 'Button', text: '批量建分支' })
+    await view.press(batchButtons[0])
+    await view.type({ label: '新分支 / Worktree 名称' }, 'feature/promo-v3', { replace: true })
+    await view.type({ label: '基础分支（可选）' }, 'main', { replace: true })
+    await view.toggle({ label: 'order-service' })
+    await view.toggle({ label: 'user-web' })
+    await view.press({ text: '开始批量创建' })
+
+    assert.deepEqual(batchInput, {
+      featureId: 'feat-1',
+      branchName: 'feature/promo-v3',
+      baseBranch: 'main',
+      projectIds: ['p-order', 'p-web']
+    })
+    assert.ok(view.find({ text: /成功 1，失败 1/ }))
+    assert.ok(view.find({ text: /git worktree failed/ }))
+
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.warnings, [])
+    assert.deepEqual(view.refusals, [])
+    await view.unmount()
+  })
+
+  test('supports focus mode banner, jump, launch agent, and live worker posts', async () => {
+    let snap = buildMockSnapshot()
+    const openedWorkspaces: string[] = []
+    const launchedAgents: unknown[] = []
+
+    const host = mockHost({
+      requests: {
+        'hub.snapshot': () => snap,
+        'workspace.open': ({ workspaceId }) => {
+          openedWorkspaces.push(workspaceId)
+          return { opened: true }
+        },
+        'agent.launch': (input) => {
+          launchedAgents.push(input)
+          return { terminalId: 'term-1' }
+        },
+        'focus.enter': ({ featureId }) => {
+          snap = {
+            ...snap,
+            focus: {
+              featureId,
+              featureName: '订单支付改造',
+              hiddenCount: 1,
+              totalGitProjects: 4
+            }
+          }
+          return { focus: snap.focus, snapshot: snap }
+        },
+        'focus.exit': () => {
+          snap = { ...snap, focus: null }
+          return { restoredCount: 4, snapshot: snap }
+        }
+      }
+    })
+
+    const view = await mount(panel, { host })
+
+    // Enter focus mode
+    await view.press({ text: '专注' })
+    assert.ok(view.find({ text: /当前专注：订单支付改造/ }))
+
+    // Exit focus mode from top banner
+    await view.press({ text: '恢复' })
+    assert.equal(view.find({ text: /当前专注：订单支付改造/ }), null)
+
+    // Jump to first workspace
+    const jumpButtons = view.findAll({ type: 'Button', text: '跳转' })
+    assert.equal(jumpButtons.length, 2)
+    await view.press(jumpButtons[0])
+    assert.deepEqual(openedWorkspaces, ['ws-order'])
+
+    // Open Launch Agent drawer and launch
+    const agentButtons = view.findAll({ type: 'Button', text: '智能体' })
+    await view.press(agentButtons[0])
+    await view.select({ label: '选择智能体' }, 'claude')
+    await view.type({ label: '初始提示词（可选）' }, '修复支付回调', { replace: true })
+    await view.press({ text: '立即拉起' })
+    assert.deepEqual(launchedAgents, [
+      { workspaceId: 'ws-order', agent: 'claude', prompt: '修复支付回调' }
+    ])
+
+    // Live worker push updates panel
+    const nextSnap = buildMockSnapshot({
+      features: [
+        {
+          ...snap.features[0],
+          name: '订单支付改造（实时更新）'
+        }
+      ]
+    })
+    await view.post('hub.updated', nextSnap)
+    assert.ok(view.find({ text: '订单支付改造（实时更新）' }))
+
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.warnings, [])
+    assert.deepEqual(view.refusals, [])
+    await view.unmount()
+  })
+
+  test('supports create, edit, archive, 2-step delete, and scales smoothly with 50 projects', async () => {
+    let snap = buildMockSnapshot({
+      projects: Array.from({ length: 50 }, (_, i) => ({
+        id: `p-${i + 1}`,
+        name: `svc-${String(i + 1).padStart(2, '0')}`,
+        kind: 'git' as const,
+        hostId: 'local',
+        path: `/repos/svc-${i + 1}`,
+        hidden: false
+      }))
+    })
+    let deletedId: string | null = null
+
+    const host = mockHost({
+      requests: {
+        'hub.snapshot': () => snap,
+        'feature.create': (input) => {
+          const created: FeatureGroup = {
+            id: 'feat-created',
+            name: input.name,
+            status: input.status ?? 'in-progress',
+            notes: input.notes ?? '',
+            mrLinks: [],
+            workspaceIds: [],
+            branchRefs: [],
+            createdAt: Date.now(),
+            updatedAt: Date.now()
+          }
+          snap = { ...snap, features: [created, ...snap.features] }
+          return { feature: created, snapshot: snap }
+        },
+        'feature.update': (input) => {
+          const nextFeatures = snap.features.map((f) =>
+            f.id === input.id
+              ? {
+                  ...f,
+                  name: input.name ?? f.name,
+                  status: input.status ?? f.status,
+                  notes: input.notes ?? f.notes
+                }
+              : f
+          )
+          const updated = nextFeatures.find((f) => f.id === input.id)!
+          snap = { ...snap, features: nextFeatures }
+          return { feature: updated, snapshot: snap }
+        },
+        'feature.delete': ({ id }) => {
+          deletedId = id
+          snap = { ...snap, features: snap.features.filter((f) => f.id !== id) }
+          return { deleted: true, snapshot: snap }
+        }
+      }
+    })
+
+    const view = await mount(panel, { host })
+
+    // Create a new feature with batch switch enabled to verify 50-project picker stays compact
+    await view.press({ text: '新建' })
+    await view.type({ label: '需求名称' }, '账务中心升级', { replace: true })
+    await view.toggle({ label: '同时批量跨仓建分支' })
+    assert.ok(view.find({ text: /展开其余 35 个仓库/ }))
+    await view.toggle({ label: '同时批量跨仓建分支' })
+    await view.press({ text: '创建需求' })
+    assert.ok(view.find({ text: '账务中心升级' }))
+
+    // Two-step delete on the newly created feature
+    await view.press({ label: '删除需求 账务中心升级' })
+    await view.press({ text: '确认删除' })
+    assert.equal(deletedId, 'feat-created')
+    assert.equal(view.find({ text: '账务中心升级' }), null)
+
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.warnings, [])
+    assert.deepEqual(view.refusals, [])
+    await view.unmount()
+  })
+})

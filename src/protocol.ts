@@ -13,6 +13,15 @@ export type FeatureBranchRef = {
   branch: string
 }
 
+export interface FeatureCrossAgent {
+  workspaceId: string
+  terminalId: string | null
+  agent: string
+  launchedAt: number
+  hostWorkspaceName: string
+  contextFilePath?: string | null
+}
+
 export type FeatureGroup = {
   id: string
   name: string
@@ -21,6 +30,7 @@ export type FeatureGroup = {
   mrLinks: MrLink[]
   workspaceIds: string[]
   branchRefs: FeatureBranchRef[]
+  crossAgent?: FeatureCrossAgent | null
   createdAt: number
   updatedAt: number
 }
@@ -179,6 +189,44 @@ export type LaunchAgentInput = {
   prompt?: string
 }
 
+export type CrossAgentTargetOption = {
+  workspaceId: string
+  label: string
+  projectName: string
+  branch: string | null
+}
+
+export type FeatureContextPreview = {
+  featureId: string
+  repoCount: number
+  commitCount: number
+  dirtyRepoCount: number
+  conversationCount: number
+  defaultTargetWorkspaceId: string | null
+  availableTargets: CrossAgentTargetOption[]
+  previewMarkdown: string
+  contextFilePath: string | null
+}
+
+export type LaunchCrossAgentResult = {
+  feature: FeatureGroup
+  crossAgent: FeatureCrossAgent
+  contextFilePath: string | null
+  snapshot: DashboardSnapshot
+}
+
+export type FocusCrossAgentResult = {
+  ok: boolean
+  focusedTerminal: boolean
+  fellBackToWorkspace: boolean
+  message: string
+}
+
+export type ClearCrossAgentResult = {
+  feature: FeatureGroup
+  snapshot: DashboardSnapshot
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'hub.snapshot': {
@@ -279,6 +327,33 @@ declare module 'orca' {
     }
     'focus.exit': {
       output: { restoredCount: number; snapshot: DashboardSnapshot }
+    }
+    'feature.previewContext': {
+      input: {
+        featureId: string
+        includeGit?: boolean
+        includeConversations?: boolean
+      }
+      output: FeatureContextPreview
+    }
+    'feature.launchCrossAgent': {
+      input: {
+        featureId: string
+        targetWorkspaceId?: string
+        agent: string
+        userPrompt?: string
+        includeGit?: boolean
+        includeConversations?: boolean
+      }
+      output: LaunchCrossAgentResult
+    }
+    'feature.focusCrossAgent': {
+      input: { featureId: string }
+      output: FocusCrossAgentResult
+    }
+    'feature.clearCrossAgent': {
+      input: { featureId: string }
+      output: ClearCrossAgentResult
     }
   }
 

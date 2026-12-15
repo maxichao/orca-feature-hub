@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "feature-hub",
   "name": "跨项目需求管家",
-  "version": "0.1.0",
-  "description": "按需求维度组织多仓库 Worktree，支持按分支自动归组、Git 与智能体实时状态监控、批量跨仓建分支与左侧栏专注模式。",
+  "version": "0.2.0",
+  "description": "按需求维度组织多仓库 Worktree，支持按分支自动归组、Git 与智能体实时状态监控、跨仓上下文智能体、批量跨仓建分支与左侧栏专注模式。",
   "engines": {
     "orca": ">=1.4.300"
   },

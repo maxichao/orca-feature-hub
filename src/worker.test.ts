@@ -1,10 +1,19 @@
 // Unit and integration tests for worker handlers, local branch scanning, safe checkout,
 // unified auto-grouping, store backward compatibility, focus mode, and batch creation.
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, describe, hostError, mockHost, mountWorker, test } from 'orca/testing'
+import {
+  buildCrossRepoPrompt,
+  collectFeatureContext,
+  collectOrcaConversations,
+  collectRepoGitContext,
+  parseOrcaWorktreePsJson,
+  writeCrossRepoContextFile,
+  type ContextRepoTarget
+} from './context'
 import {
   collectGitStatuses,
   collectLocalBranches,
@@ -528,6 +537,7 @@ describe('store and auto-grouping', () => {
     assert.equal(loaded.features[0].id, 'feat-v1')
     assert.deepEqual(loaded.features[0].workspaceIds, ['ws-1', 'ws-2'])
     assert.deepEqual(loaded.features[0].branchRefs, [])
+    assert.equal(loaded.features[0].crossAgent, null)
     assert.equal(loaded.features[0].mrLinks.length, 1)
 
     const malformed = normalizeStoredState({
@@ -1106,5 +1116,402 @@ describe('worker integration', () => {
     assert.deepEqual(worker.refusals, [])
 
     await worker.deactivate()
+  })
+
+  test('cross-repo context: collects real multi-repo git context (checked-out + un-checked-out), parses Orca CLI conversations with fallback, truncates prompt, and writes temp snapshot', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'feature-hub-v02-ctx-'))
+    try {
+      // Repo 1: checked out on feature branch with 2 commits ahead of release + 1 dirty file
+      const orderDir = initTempGitRepo(tempRoot, 'order-service', 'release')
+      runGitSync(orderDir, ['checkout', '-b', 'feature/cross-ctx'])
+      writeFileSync(join(orderDir, 'order.ts'), 'export const orderVersion = 1\n', 'utf8')
+      runGitSync(orderDir, ['add', 'order.ts'])
+      runGitSync(orderDir, ['commit', '-m', 'feat: add order endpoint'])
+      writeFileSync(join(orderDir, 'order.ts'), 'export const orderVersion = 2\n', 'utf8')
+      runGitSync(orderDir, ['add', 'order.ts'])
+      runGitSync(orderDir, ['commit', '-m', 'fix: handle idempotency'])
+      writeFileSync(join(orderDir, 'draft.txt'), 'wip local change\n', 'utf8')
+
+      // Repo 2: main dir stays on main, feature branch exists locally un-checked-out with 1 commit
+      const payDir = initTempGitRepo(tempRoot, 'payment-service', 'main')
+      runGitSync(payDir, ['checkout', '-b', 'feature/cross-ctx'])
+      writeFileSync(join(payDir, 'pay.ts'), 'export const payReady = true\n', 'utf8')
+      runGitSync(payDir, ['add', 'pay.ts'])
+      runGitSync(payDir, ['commit', '-m', 'feat: add payment callback'])
+      runGitSync(payDir, ['checkout', 'main'])
+      // Dirty file on main should NOT be attributed to un-checked-out feature branch
+      writeFileSync(join(payDir, 'unrelated.txt'), 'main dirty\n', 'utf8')
+
+      const targets: ContextRepoTarget[] = [
+        {
+          key: 'ws:ws-order',
+          projectId: 'p-order',
+          projectName: 'order-service',
+          workspaceId: 'ws-order',
+          path: orderDir,
+          branch: 'feature/cross-ctx',
+          checkedOut: true,
+          hostId: 'local'
+        },
+        {
+          key: 'ref:p-pay::feature/cross-ctx',
+          projectId: 'p-pay',
+          projectName: 'payment-service',
+          workspaceId: null,
+          path: payDir,
+          branch: 'feature/cross-ctx',
+          checkedOut: false,
+          hostId: 'local'
+        }
+      ]
+
+      const longPrompt = '请帮忙排查订单回调幂等逻辑 '.repeat(30)
+      const longReply = '已确认需要增加唯一事务键并补充单元测试 '.repeat(35)
+      const mockWorktreePsJson = JSON.stringify({
+        ok: true,
+        result: {
+          worktrees: [
+            {
+              worktreeId: 'ws-order',
+              path: orderDir.replace(/\\/g, '/'),
+              branch: 'refs/heads/feature/cross-ctx',
+              agents: [
+                {
+                  agentType: 'antigravity',
+                  conversationName: '订单幂等排查',
+                  prompt: longPrompt,
+                  lastAssistantMessage: longReply,
+                  state: 'done',
+                  updatedAt: 1700000004000
+                },
+                {
+                  agentType: 'codex',
+                  taskTitle: '早期设计讨论',
+                  prompt: '确认接口字段',
+                  lastAssistantMessage: '已对齐 JSON 字段名',
+                  state: 'done',
+                  updatedAt: 1700000002000
+                },
+                {
+                  agentType: 'claude',
+                  conversationName: '空对话应忽略',
+                  prompt: '   ',
+                  lastAssistantMessage: '',
+                  updatedAt: 1700000005000
+                },
+                {
+                  agentType: 'cursor',
+                  conversationName: '第三次讨论',
+                  prompt: '检查超时配置',
+                  lastAssistantMessage: '默认 3s 合理',
+                  updatedAt: 1700000003000
+                },
+                {
+                  agentType: 'codex',
+                  conversationName: '最旧对话超过3条上限',
+                  prompt: '最旧问题',
+                  lastAssistantMessage: '最旧回答',
+                  updatedAt: 1700000001000
+                }
+              ]
+            },
+            {
+              worktreeId: 'ws-pay-main',
+              path: payDir,
+              branch: 'refs/heads/main',
+              agents: [
+                {
+                  agentType: 'antigravity',
+                  conversationName: '主干无关对话',
+                  prompt: '不应该混入未检出特性分支',
+                  lastAssistantMessage: '主干回复',
+                  updatedAt: 1700000009000
+                }
+              ]
+            }
+          ]
+        }
+      })
+
+      const feature = {
+        id: 'feat/cross-1',
+        name: '订单支付联调',
+        status: 'in-progress' as const,
+        notes: '先合支付回调再合订单服务',
+        mrLinks: [
+          {
+            id: 'mr-1',
+            label: 'order-service !88',
+            url: 'https://git.example.com/team/order-service/-/merge_requests/88'
+          }
+        ],
+        workspaceIds: ['ws-order'],
+        branchRefs: [{ projectId: 'p-pay', branch: 'feature/cross-ctx' }],
+        crossAgent: null,
+        createdAt: 1700000000000,
+        updatedAt: 1700000000000
+      }
+
+      const summary = await collectFeatureContext(feature, targets, {
+        execOrcaCli: async () => mockWorktreePsJson
+      })
+
+      assert.equal(summary.repoCount, 2)
+      assert.equal(summary.commitCount, 3)
+      assert.equal(summary.dirtyRepoCount, 1)
+      assert.equal(summary.conversationCount, 3)
+
+      const orderCtx = summary.repos[0]
+      assert.equal(orderCtx.git?.baseRef, 'release')
+      assert.equal(orderCtx.git?.commits.length, 2)
+      assert.ok(orderCtx.git?.diffStat.some((l) => l.includes('order.ts')))
+      assert.ok(orderCtx.git?.uncommittedFiles.some((l) => l.includes('draft.txt')))
+      assert.equal(orderCtx.conversations.length, 3)
+      assert.equal(orderCtx.conversations[0].title, '订单幂等排查')
+      assert.ok(orderCtx.conversations[0].prompt.length <= 240)
+      assert.ok(orderCtx.conversations[0].lastAssistantMessage.length <= 420)
+      assert.equal(
+        orderCtx.conversations.some((c) => c.title === '最旧对话超过3条上限'),
+        false
+      )
+
+      const payCtx = summary.repos[1]
+      assert.equal(payCtx.git?.baseRef, 'main')
+      assert.equal(payCtx.git?.commits.length, 1)
+      assert.ok(payCtx.git?.diffStat.some((l) => l.includes('pay.ts')))
+      assert.deepEqual(payCtx.git?.uncommittedFiles, [])
+      assert.equal(payCtx.conversations.length, 0)
+
+      // Graceful fallback when Orca CLI fails or returns non-JSON
+      const failedConvs = await collectOrcaConversations(targets, {
+        execOrcaCli: async () => {
+          throw new Error('spawn orca ENOENT')
+        }
+      })
+      assert.deepEqual(failedConvs.get('ws:ws-order'), [])
+      assert.deepEqual(parseOrcaWorktreePsJson('not valid json {{'), [])
+
+      // Single repo missing path degrades cleanly
+      const missingGit = await collectRepoGitContext({
+        key: 'missing',
+        projectId: 'p-x',
+        projectName: 'missing-svc',
+        workspaceId: null,
+        path: join(tempRoot, 'does-not-exist'),
+        branch: 'feat/x',
+        checkedOut: false,
+        hostId: 'local'
+      })
+      assert.ok(missingGit.error)
+
+      // Temp snapshot write + prompt truncation preserves userPrompt and references contextFilePath
+      const builtFull = buildCrossRepoPrompt(summary, {
+        userPrompt: '请继续补充边界单测并对齐两仓 DTO'
+      })
+      assert.match(builtFull.fullMarkdown, /订单支付联调/)
+      assert.match(builtFull.fullMarkdown, /order-service/)
+      assert.match(builtFull.fullMarkdown, /payment-service/)
+      assert.match(builtFull.fullMarkdown, /订单幂等排查/)
+      assert.match(builtFull.fullMarkdown, /请继续补充边界单测并对齐两仓 DTO/)
+
+      const writtenPath = await writeCrossRepoContextFile(feature.id, builtFull.fullMarkdown, {
+        baseDir: join(tempRoot, 'snapshots')
+      })
+      assert.ok(writtenPath)
+      assert.equal(readFileSync(writtenPath, 'utf8'), builtFull.fullMarkdown)
+
+      const truncated = buildCrossRepoPrompt(summary, {
+        userPrompt: '请优先检查支付回调幂等性',
+        contextFilePath: writtenPath,
+        maxInlineChars: 700
+      })
+      assert.equal(truncated.truncated, true)
+      assert.ok(truncated.inlinePrompt.length <= 700)
+      assert.ok(truncated.inlinePrompt.includes(writtenPath))
+      assert.ok(truncated.inlinePrompt.includes('请优先检查支付回调幂等性'))
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('worker cross-agent handlers: previewContext, launchCrossAgent, focusCrossAgent (live & fallback), and clearCrossAgent', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'feature-hub-v02-worker-'))
+    const prevOrcaCli = process.env.ORCA_CLI_COMMAND
+    process.env.ORCA_CLI_COMMAND = join(tempRoot, 'nonexistent-orca-bin')
+    try {
+      const orderDir = initTempGitRepo(tempRoot, 'order-service', 'release')
+      runGitSync(orderDir, ['checkout', '-b', 'feature/pay-link'])
+      writeFileSync(join(orderDir, 'a.ts'), 'export const a = 1\n', 'utf8')
+      runGitSync(orderDir, ['add', 'a.ts'])
+      runGitSync(orderDir, ['commit', '-m', 'feat: order logic'])
+
+      const payDir = initTempGitRepo(tempRoot, 'payment-service', 'release')
+      runGitSync(payDir, ['branch', 'feature/pay-link'])
+
+      const projects: MockProject[] = [
+        { id: 'p-order', name: 'order-service', kind: 'git', hostId: 'local', path: orderDir, hidden: false },
+        { id: 'p-pay', name: 'payment-service', kind: 'git', hostId: 'local', path: payDir, hidden: false }
+      ]
+      const workspaces: MockWorkspace[] = [
+        {
+          id: 'ws-order-1',
+          kind: 'worktree',
+          name: 'feature/pay-link',
+          project: 'order-service',
+          projectId: 'p-order',
+          path: orderDir,
+          branch: 'feature/pay-link',
+          hostId: 'local',
+          status: { state: 'inactive', unread: false, terminalCount: 0, lastActivityAt: null }
+        },
+        {
+          id: 'ws-pay-main',
+          kind: 'worktree',
+          name: 'release',
+          project: 'payment-service',
+          projectId: 'p-pay',
+          path: payDir,
+          branch: 'release',
+          hostId: 'local',
+          status: { state: 'inactive', unread: false, terminalCount: 0, lastActivityAt: null }
+        }
+      ]
+
+      let focusTerminalBehavior: 'ok' | 'false' | 'throw' = 'ok'
+      const focusedTerminals: string[] = []
+      const openedWorkspaces: string[] = []
+      const launchedAgents: { workspaceId: string; agent: string; prompt?: string }[] = []
+
+      const host = mockHost({
+        storage: {
+          [STORAGE_KEY]: {
+            version: 1,
+            focus: null,
+            features: [
+              {
+                id: 'feat-cross',
+                name: '订单支付联动',
+                status: 'in-progress',
+                notes: '两仓联动改造',
+                mrLinks: [],
+                workspaceIds: ['ws-order-1'],
+                branchRefs: [{ projectId: 'p-pay', branch: 'feature/pay-link' }],
+                createdAt: 1700000000000,
+                updatedAt: 1700000000000
+              }
+            ]
+          }
+        },
+        results: {
+          'project.list': () => ({ projects, truncated: false }),
+          'workspace.list': () => ({ workspaces, truncated: false }),
+          'workspace.readContext': () => null,
+          'agents.list': () => ({ agents: [] }),
+          'statusBar.update': () => ({ ok: true }),
+          'agent.launch': (params: { workspaceId: string; agent: string; prompt?: string }) => {
+            launchedAgents.push(params)
+            return { terminalId: 'term-cross-77' }
+          },
+          'terminal.focus': (params: { terminalId: string }) => {
+            focusedTerminals.push(params.terminalId)
+            if (focusTerminalBehavior === 'throw') {
+              throw hostError('action_failed', 'terminal closed')
+            }
+            return { focused: focusTerminalBehavior === 'ok' }
+          },
+          'workspace.open': (params: { workspaceId: string }) => {
+            openedWorkspaces.push(params.workspaceId)
+            return { opened: true }
+          }
+        }
+      })
+
+      const worker = await mountWorker(main, { host })
+
+      // 1. Preview context returns counts, default target, available targets, markdown, and temp path
+      const preview = await worker.request('feature.previewContext', { featureId: 'feat-cross' })
+      assert.equal(preview.featureId, 'feat-cross')
+      assert.equal(preview.repoCount, 2)
+      assert.equal(preview.commitCount, 1)
+      assert.equal(preview.dirtyRepoCount, 0)
+      assert.equal(preview.conversationCount, 0)
+      assert.equal(preview.defaultTargetWorkspaceId, 'ws-order-1')
+      assert.equal(preview.availableTargets.length, 2)
+      assert.match(preview.previewMarkdown, /订单支付联动/)
+      assert.match(preview.previewMarkdown, /order-service/)
+      assert.match(preview.previewMarkdown, /payment-service/)
+      assert.ok(preview.contextFilePath)
+
+      // 2. Launch cross-repo agent combines context, persists crossAgent, and focuses terminal
+      const launched = await worker.request('feature.launchCrossAgent', {
+        featureId: 'feat-cross',
+        agent: 'antigravity',
+        userPrompt: '继续推进支付回调对接'
+      })
+      assert.equal(launched.crossAgent.workspaceId, 'ws-order-1')
+      assert.equal(launched.crossAgent.terminalId, 'term-cross-77')
+      assert.equal(launched.crossAgent.agent, 'antigravity')
+      assert.ok(launched.contextFilePath)
+      assert.equal(launchedAgents.length, 1)
+      assert.equal(launchedAgents[0].workspaceId, 'ws-order-1')
+      assert.equal(launchedAgents[0].agent, 'antigravity')
+      assert.match(launchedAgents[0].prompt ?? '', /订单支付联动/)
+      assert.match(launchedAgents[0].prompt ?? '', /继续推进支付回调对接/)
+      assert.deepEqual(focusedTerminals, ['term-cross-77'])
+      assert.deepEqual(openedWorkspaces, [])
+
+      // Verify persisted in storage:own
+      const storedAfterLaunch = host.data().storage[STORAGE_KEY] as FeatureHubStoredState
+      assert.equal(storedAfterLaunch.features[0].crossAgent?.terminalId, 'term-cross-77')
+      assert.equal(storedAfterLaunch.features[0].crossAgent?.workspaceId, 'ws-order-1')
+
+      // 3. focusCrossAgent focuses live terminal directly
+      const focusedLive = await worker.request('feature.focusCrossAgent', {
+        featureId: 'feat-cross'
+      })
+      assert.equal(focusedLive.ok, true)
+      assert.equal(focusedLive.focusedTerminal, true)
+      assert.equal(focusedLive.fellBackToWorkspace, false)
+
+      // 4. focusCrossAgent falls back to workspace.open when terminal.focus returns false
+      focusTerminalBehavior = 'false'
+      const focusedFallbackFalse = await worker.request('feature.focusCrossAgent', {
+        featureId: 'feat-cross'
+      })
+      assert.equal(focusedFallbackFalse.ok, true)
+      assert.equal(focusedFallbackFalse.focusedTerminal, false)
+      assert.equal(focusedFallbackFalse.fellBackToWorkspace, true)
+      assert.deepEqual(openedWorkspaces, ['ws-order-1'])
+
+      // 5. focusCrossAgent falls back to workspace.open when terminal.focus throws
+      focusTerminalBehavior = 'throw'
+      const focusedFallbackThrow = await worker.request('feature.focusCrossAgent', {
+        featureId: 'feat-cross'
+      })
+      assert.equal(focusedFallbackThrow.ok, true)
+      assert.equal(focusedFallbackThrow.focusedTerminal, false)
+      assert.equal(focusedFallbackThrow.fellBackToWorkspace, true)
+      assert.deepEqual(openedWorkspaces, ['ws-order-1', 'ws-order-1'])
+
+      // 6. clearCrossAgent resets crossAgent to null and persists
+      const cleared = await worker.request('feature.clearCrossAgent', { featureId: 'feat-cross' })
+      assert.equal(cleared.feature.crossAgent, null)
+      const storedAfterClear = host.data().storage[STORAGE_KEY] as FeatureHubStoredState
+      assert.equal(storedAfterClear.features[0].crossAgent, null)
+
+      await assert.rejects(() =>
+        worker.request('feature.focusCrossAgent', { featureId: 'feat-cross' })
+      )
+
+      assert.deepEqual(worker.refusals, [])
+      await worker.deactivate()
+    } finally {
+      if (prevOrcaCli === undefined) {
+        delete process.env.ORCA_CLI_COMMAND
+      } else {
+        process.env.ORCA_CLI_COMMAND = prevOrcaCli
+      }
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
   })
 })

@@ -13,12 +13,14 @@ import {
   Input,
   plugin,
   read,
+  RelativeTime,
   Row,
   Select,
   Separator,
   set,
   shell,
   Skeleton,
+  Spinner,
   Stack,
   Switch,
   Tab,
@@ -33,8 +35,10 @@ import type {
   AgentState,
   AutoGroupCandidate,
   BatchCreateRepoResult,
+  CrossAgentTargetOption,
   DashboardSnapshot,
   FeatureBranchRef,
+  FeatureContextPreview,
   FeatureGroup,
   FeatureStatus,
   LocalBranchSnapshot,
@@ -112,6 +116,21 @@ const formMrLabelAtom = atom<string>('form.mrLabel', '')
 const formMrUrlAtom = atom<string>('form.mrUrl', '')
 
 const autoGroupTargetMapAtom = atom<Record<string, string>>('form.autoGroupTargets', {})
+
+// Cross-repo context agent drawer atoms
+const crossAgentDrawerFeatureIdAtom = atom<string | null>('hub.crossAgentDrawerFeatureId', null, {
+  persist: 'plugin'
+})
+const crossPreviewAtom = atom<FeatureContextPreview | null>('cross.preview', null)
+const crossPreviewLoadingAtom = atom<boolean>('cross.previewLoading', false)
+const crossPreviewErrorAtom = atom<string | null>('cross.previewError', null)
+const crossIncludeGitAtom = atom<boolean>('cross.includeGit', true)
+const crossIncludeConversationsAtom = atom<boolean>('cross.includeConversations', true)
+const crossShowPreviewAtom = atom<boolean>('cross.showPreview', false)
+const crossTargetWorkspaceAtom = atom<string>('cross.targetWorkspace', '')
+const crossUserPromptAtom = atom<string>('cross.userPrompt', '')
+
+let crossPreviewRequestSeq = 0
 
 // --- Helpers ---
 function branchKey(projectId: string, branch: string): string {
@@ -217,6 +236,17 @@ function resetForms(): void {
   set(formMrUrlAtom, '')
 }
 
+function closeCrossAgentDrawer(): void {
+  crossPreviewRequestSeq += 1
+  set(crossAgentDrawerFeatureIdAtom, null)
+  set(crossPreviewAtom, null)
+  set(crossPreviewLoadingAtom, false)
+  set(crossPreviewErrorAtom, null)
+  set(crossShowPreviewAtom, false)
+  set(crossTargetWorkspaceAtom, '')
+  set(crossUserPromptAtom, '')
+}
+
 function closeActiveView(): void {
   set(activeViewAtom, { kind: 'none' })
   resetForms()
@@ -258,12 +288,14 @@ async function refreshSnapshot(refreshGit: boolean): Promise<void> {
 
 // --- Actions ---
 function openCreateFeatureView(): void {
+  closeCrossAgentDrawer()
   resetForms()
   set(feedbackAtom, null)
   set(activeViewAtom, { kind: 'create-feature' })
 }
 
 function openEditFeatureView(feature: FeatureGroup): void {
+  closeCrossAgentDrawer()
   resetForms()
   set(formNameAtom, feature.name)
   set(formStatusAtom, feature.status)
@@ -273,18 +305,21 @@ function openEditFeatureView(feature: FeatureGroup): void {
 }
 
 function openBatchCreateView(featureId: string): void {
+  closeCrossAgentDrawer()
   resetForms()
   set(feedbackAtom, null)
   set(activeViewAtom, { kind: 'batch-create', featureId })
 }
 
 function openAttachWorkspaceView(featureId: string): void {
+  closeCrossAgentDrawer()
   resetForms()
   set(feedbackAtom, null)
   set(activeViewAtom, { kind: 'attach-workspace', featureId })
 }
 
 function openLaunchAgentView(ws: WorkspaceSnapshot): void {
+  closeCrossAgentDrawer()
   set(formPromptAtom, '')
   set(feedbackAtom, null)
   set(activeViewAtom, {
@@ -296,6 +331,7 @@ function openLaunchAgentView(ws: WorkspaceSnapshot): void {
 }
 
 function openAddMrView(featureId: string): void {
+  closeCrossAgentDrawer()
   set(formMrLabelAtom, '')
   set(formMrUrlAtom, '')
   set(feedbackAtom, null)
@@ -307,8 +343,138 @@ function toggleAutoGroupView(): void {
   if (current.kind === 'auto-group') {
     set(activeViewAtom, { kind: 'none' })
   } else {
+    closeCrossAgentDrawer()
     set(feedbackAtom, null)
     set(activeViewAtom, { kind: 'auto-group' })
+  }
+}
+
+async function loadCrossAgentPreview(
+  featureId: string,
+  options?: { includeGit?: boolean; includeConversations?: boolean }
+): Promise<void> {
+  const seq = (crossPreviewRequestSeq += 1)
+  const includeGit = options?.includeGit ?? read(crossIncludeGitAtom)
+  const includeConversations = options?.includeConversations ?? read(crossIncludeConversationsAtom)
+
+  set(crossPreviewLoadingAtom, true)
+  set(crossPreviewErrorAtom, null)
+  try {
+    const preview = await plugin.request('feature.previewContext', {
+      featureId,
+      includeGit,
+      includeConversations
+    })
+    if (seq !== crossPreviewRequestSeq || read(crossAgentDrawerFeatureIdAtom) !== featureId) {
+      return
+    }
+    set(crossPreviewAtom, preview)
+    const currentTarget = read(crossTargetWorkspaceAtom)
+    const hasCurrent = preview.availableTargets.some((t) => t.workspaceId === currentTarget)
+    if (!hasCurrent) {
+      set(
+        crossTargetWorkspaceAtom,
+        preview.defaultTargetWorkspaceId ?? preview.availableTargets[0]?.workspaceId ?? ''
+      )
+    }
+    set(crossPreviewLoadingAtom, false)
+  } catch (error) {
+    if (seq !== crossPreviewRequestSeq || read(crossAgentDrawerFeatureIdAtom) !== featureId) {
+      return
+    }
+    set(crossPreviewErrorAtom, errorMessage(error))
+    set(crossPreviewLoadingAtom, false)
+  }
+}
+
+function toggleCrossAgentDrawer(featureId: string): void {
+  if (read(crossAgentDrawerFeatureIdAtom) === featureId) {
+    closeCrossAgentDrawer()
+    return
+  }
+  closeActiveView()
+  set(feedbackAtom, null)
+  set(crossIncludeGitAtom, true)
+  set(crossIncludeConversationsAtom, true)
+  set(crossShowPreviewAtom, false)
+  set(crossUserPromptAtom, '')
+  set(crossPreviewAtom, null)
+  set(crossPreviewErrorAtom, null)
+  set(crossTargetWorkspaceAtom, '')
+  set(crossAgentDrawerFeatureIdAtom, featureId)
+  void loadCrossAgentPreview(featureId, { includeGit: true, includeConversations: true })
+}
+
+function handleToggleCrossContextOption(
+  featureId: string,
+  which: 'git' | 'conversations',
+  checked: boolean
+): void {
+  if (which === 'git') {
+    set(crossIncludeGitAtom, checked)
+  } else {
+    set(crossIncludeConversationsAtom, checked)
+  }
+  void loadCrossAgentPreview(featureId, {
+    includeGit: which === 'git' ? checked : read(crossIncludeGitAtom),
+    includeConversations:
+      which === 'conversations' ? checked : read(crossIncludeConversationsAtom)
+  })
+}
+
+async function handleLaunchCrossAgentSubmit(
+  featureId: string,
+  fallbackTargetWorkspaceId: string
+): Promise<void> {
+  const agent = read(formAgentAtom) || 'antigravity'
+  const targetWorkspaceId = read(crossTargetWorkspaceAtom).trim() || fallbackTargetWorkspaceId
+  const userPrompt = read(crossUserPromptAtom).trim()
+  const includeGit = read(crossIncludeGitAtom)
+  const includeConversations = read(crossIncludeConversationsAtom)
+
+  if (!targetWorkspaceId) {
+    set(feedbackAtom, { tone: 'warning', title: '请选择一个宿主工作区' })
+    return
+  }
+
+  const res = await runAction(() =>
+    plugin.request('feature.launchCrossAgent', {
+      featureId,
+      targetWorkspaceId,
+      agent,
+      ...(userPrompt ? { userPrompt } : {}),
+      includeGit,
+      includeConversations
+    })
+  )
+  if (res) {
+    set(snapshotAtom, res.snapshot)
+    closeCrossAgentDrawer()
+    set(feedbackAtom, {
+      tone: 'success',
+      title: `已在「${res.crossAgent.hostWorkspaceName}」启动跨仓 ${res.crossAgent.agent} 会话`
+    })
+  }
+}
+
+async function handleFocusCrossAgent(featureId: string): Promise<void> {
+  const res = await runAction(() => plugin.request('feature.focusCrossAgent', { featureId }))
+  if (res) {
+    set(feedbackAtom, {
+      tone: res.focusedTerminal ? 'success' : 'warning',
+      title: res.message
+    })
+  }
+}
+
+async function handleClearCrossAgent(featureId: string): Promise<void> {
+  const res = await runAction(() => plugin.request('feature.clearCrossAgent', { featureId }))
+  if (res) {
+    set(snapshotAtom, res.snapshot)
+    set(feedbackAtom, {
+      tone: 'neutral',
+      title: `已解绑「${res.feature.name}」的跨仓会话`
+    })
   }
 }
 
@@ -1454,6 +1620,190 @@ function renderLocalBranchRow(
   )
 }
 
+function buildFallbackHostTargets(
+  feature: FeatureGroup,
+  snapshot: DashboardSnapshot,
+  localBranchByKey: ReadonlyMap<string, LocalBranchSnapshot>,
+  worktreeByProjectBranch: ReadonlyMap<string, WorkspaceSnapshot>
+): CrossAgentTargetOption[] {
+  const options: CrossAgentTargetOption[] = []
+  const seen = new Set<string>()
+  const addWs = (ws: WorkspaceSnapshot | undefined, labelPrefix?: string): void => {
+    if (!ws || seen.has(ws.id)) return
+    seen.add(ws.id)
+    const branch = ws.branch || ws.name
+    options.push({
+      workspaceId: ws.id,
+      label: labelPrefix ? `${labelPrefix}（${branch}）` : `${ws.projectName} · ${branch}`,
+      projectName: ws.projectName,
+      branch: ws.branch
+    })
+  }
+
+  for (const wsId of feature.workspaceIds) {
+    addWs(snapshot.workspaces[wsId])
+  }
+  for (const ref of feature.branchRefs ?? []) {
+    const key = branchKey(ref.projectId, ref.branch)
+    const matched = worktreeByProjectBranch.get(key)
+    if (matched) {
+      addWs(matched)
+    } else {
+      const lb = localBranchByKey.get(key)
+      if (lb?.mainWorkspaceId) {
+        addWs(snapshot.workspaces[lb.mainWorkspaceId], `${lb.projectName} 主工作区`)
+      }
+    }
+  }
+  return options
+}
+
+function renderCrossAgentDrawer(
+  feature: FeatureGroup,
+  snapshot: DashboardSnapshot,
+  localBranchByKey: ReadonlyMap<string, LocalBranchSnapshot>,
+  worktreeByProjectBranch: ReadonlyMap<string, WorkspaceSnapshot>,
+  busy: boolean
+) {
+  const preview = read(crossPreviewAtom)
+  const matchingPreview = preview && preview.featureId === feature.id ? preview : null
+  const previewLoading = read(crossPreviewLoadingAtom)
+  const previewError = read(crossPreviewErrorAtom)
+  const includeGit = read(crossIncludeGitAtom)
+  const includeConversations = read(crossIncludeConversationsAtom)
+  const showPreview = read(crossShowPreviewAtom)
+
+  const targetList =
+    matchingPreview && matchingPreview.availableTargets.length > 0
+      ? matchingPreview.availableTargets
+      : buildFallbackHostTargets(feature, snapshot, localBranchByKey, worktreeByProjectBranch)
+
+  const hostOptions = targetList.map((t) => ({ value: t.workspaceId, label: t.label }))
+  const storedTarget = read(crossTargetWorkspaceAtom)
+  const selectedHostWorkspaceId = hostOptions.some((o) => o.value === storedTarget)
+    ? storedTarget
+    : matchingPreview?.defaultTargetWorkspaceId &&
+        hostOptions.some((o) => o.value === matchingPreview.defaultTargetWorkspaceId)
+      ? matchingPreview.defaultTargetWorkspaceId
+      : (hostOptions[0]?.value ?? '')
+
+  return (
+    <Box border="accent" radius="sm" padding="xs" gap="xs" background="muted">
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Text size="xs" weight="semibold">
+          跨仓上下文智能体
+        </Text>
+        <Button
+          size="xs"
+          variant="ghost"
+          icon={showPreview ? 'collapse' : 'expand'}
+          disabled={busy || previewLoading || !matchingPreview}
+          onPress={() => update(crossShowPreviewAtom, (v) => !v)}
+        >
+          {showPreview ? '收起上下文' : '预览上下文'}
+        </Button>
+      </Row>
+
+      {previewLoading ? (
+        <Spinner label="正在汇总各仓 Git 与对话上下文..." />
+      ) : previewError ? (
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Text size="xs" tone="danger">
+            上下文采集失败：{previewError}
+          </Text>
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="refresh"
+            disabled={busy}
+            onPress={() => void loadCrossAgentPreview(feature.id)}
+          >
+            重试
+          </Button>
+        </Row>
+      ) : matchingPreview ? (
+        <Row gap="xs" align="center" wrap>
+          <Badge tone="accent">{`${matchingPreview.repoCount} 仓`}</Badge>
+          <Badge tone="neutral">{`${matchingPreview.commitCount} 条提交`}</Badge>
+          {matchingPreview.dirtyRepoCount > 0 ? (
+            <Badge tone="warning">{`${matchingPreview.dirtyRepoCount} 仓有改动`}</Badge>
+          ) : null}
+          <Badge tone="neutral">{`${matchingPreview.conversationCount} 条历史对话`}</Badge>
+        </Row>
+      ) : null}
+
+      <Stack gap="xs">
+        <Checkbox
+          label="带入各仓 Git 提交与改动"
+          checked={includeGit}
+          disabled={busy}
+          onChange={(checked) => handleToggleCrossContextOption(feature.id, 'git', checked)}
+        />
+        <Checkbox
+          label="带入各仓历史对话摘要"
+          checked={includeConversations}
+          disabled={busy}
+          onChange={(checked) =>
+            handleToggleCrossContextOption(feature.id, 'conversations', checked)
+          }
+        />
+      </Stack>
+
+      {showPreview && matchingPreview ? (
+        <Box border radius="sm" padding="xs" maxHeight={200} scroll="y" background="card">
+          <Code block>{matchingPreview.previewMarkdown}</Code>
+        </Box>
+      ) : null}
+
+      <Select
+        label="选择智能体"
+        value={read(formAgentAtom)}
+        options={AGENT_OPTIONS}
+        disabled={busy}
+        onChange={(v) => set(formAgentAtom, v)}
+      />
+
+      {hostOptions.length > 0 ? (
+        <Select
+          label="宿主工作区"
+          value={selectedHostWorkspaceId}
+          options={hostOptions}
+          disabled={busy}
+          onChange={(v) => set(crossTargetWorkspaceAtom, v)}
+        />
+      ) : (
+        <Text size="xs" tone="warning">
+          当前需求没有可用的已检出宿主工作区，请先关联工作区或检出本地分支。
+        </Text>
+      )}
+
+      <Textarea
+        label="本次任务说明（可选）"
+        placeholder="例如：基于上面两个仓的改动，继续联调或补充边界处理..."
+        rows={2}
+        value={read(crossUserPromptAtom)}
+        disabled={busy}
+        onChange={(v) => set(crossUserPromptAtom, v)}
+      />
+
+      <Row justify="end" gap="xs" wrap>
+        <Button size="xs" variant="ghost" disabled={busy} onPress={closeCrossAgentDrawer}>
+          取消
+        </Button>
+        <Button
+          size="xs"
+          tone="accent"
+          icon="bot"
+          disabled={busy || previewLoading || !selectedHostWorkspaceId}
+          onPress={() => handleLaunchCrossAgentSubmit(feature.id, selectedHostWorkspaceId)}
+        >
+          带上下文启动
+        </Button>
+      </Row>
+    </Box>
+  )
+}
+
 function renderFeatureCard(
   feature: FeatureGroup,
   snapshot: DashboardSnapshot,
@@ -1465,6 +1815,7 @@ function renderFeatureCard(
   const isFocused = snapshot.focus?.featureId === feature.id
   const meta = statusMeta(feature.status)
   const confirmingDelete = read(confirmDeleteAtom) === feature.id
+  const isCrossDrawerOpen = read(crossAgentDrawerFeatureIdAtom) === feature.id
 
   const branchRefs = feature.branchRefs ?? []
   const branchRefByKey = new Map<string, FeatureBranchRef>()
@@ -1616,12 +1967,51 @@ function renderFeatureCard(
         )}
       </Stack>
 
+      {feature.crossAgent ? (
+        <Box border="accent" radius="sm" padding="xs" background="muted">
+          <Row justify="between" align="center" gap="xs" wrap>
+            <Row gap="xs" align="center" wrap>
+              <Button
+                size="xs"
+                variant="outline"
+                tone="accent"
+                icon="agent"
+                disabled={busy}
+                onPress={() => handleFocusCrossAgent(feature.id)}
+              >
+                切回跨仓会话
+              </Button>
+              <Badge tone="accent">{feature.crossAgent.agent}</Badge>
+              <RelativeTime at={feature.crossAgent.launchedAt} format="short" muted />
+            </Row>
+            <IconButton
+              icon="close"
+              size="xs"
+              variant="ghost"
+              label={`解绑跨仓会话 ${feature.name}`}
+              disabled={busy}
+              onPress={() => handleClearCrossAgent(feature.id)}
+            />
+          </Row>
+        </Box>
+      ) : null}
+
       <Separator />
 
       <Row justify="between" align="center" gap="xs" wrap>
         <Row gap="xs" wrap>
           {feature.status !== 'archived' ? (
             <Row gap="xs" wrap>
+              <Button
+                size="xs"
+                variant={isCrossDrawerOpen ? 'outline' : 'ghost'}
+                tone={isCrossDrawerOpen ? 'accent' : undefined}
+                icon="bot"
+                disabled={busy || totalItemCount === 0}
+                onPress={() => toggleCrossAgentDrawer(feature.id)}
+              >
+                跨仓智能体
+              </Button>
               <Button
                 size="xs"
                 variant="ghost"
@@ -1701,6 +2091,16 @@ function renderFeatureCard(
           />
         )}
       </Row>
+
+      {isCrossDrawerOpen
+        ? renderCrossAgentDrawer(
+            feature,
+            snapshot,
+            localBranchByKey,
+            worktreeByProjectBranch,
+            busy
+          )
+        : null}
     </Box>
   )
 }
@@ -1775,6 +2175,10 @@ export function setup(ctx: PanelContext): void {
     })
   )
   void refreshSnapshot(true)
+  const initialCrossDrawerId = read(crossAgentDrawerFeatureIdAtom)
+  if (initialCrossDrawerId) {
+    void loadCrossAgentPreview(initialCrossDrawerId)
+  }
 }
 
 export default function Panel() {

@@ -5,6 +5,7 @@ import type {
   AutoGroupCandidate,
   AutoGroupWorkspaceRef,
   FeatureBranchRef,
+  FeatureCrossAgent,
   FeatureGroup,
   FeatureHubStoredState,
   FeatureStatus,
@@ -128,6 +129,33 @@ function normalizeMrLinks(raw: unknown): MrLink[] {
   return links
 }
 
+function normalizeCrossAgent(raw: unknown): FeatureCrossAgent | null {
+  if (!isRecord(raw)) return null
+  const workspaceId = typeof raw.workspaceId === 'string' && raw.workspaceId.trim() ? raw.workspaceId.trim() : null
+  const agent = typeof raw.agent === 'string' && raw.agent.trim() ? raw.agent.trim() : null
+  if (!workspaceId || !agent) return null
+  const terminalId =
+    typeof raw.terminalId === 'string' && raw.terminalId.trim() ? raw.terminalId.trim() : null
+  const launchedAt =
+    typeof raw.launchedAt === 'number' && Number.isFinite(raw.launchedAt) ? raw.launchedAt : Date.now()
+  const hostWorkspaceName =
+    typeof raw.hostWorkspaceName === 'string' && raw.hostWorkspaceName.trim()
+      ? raw.hostWorkspaceName.trim()
+      : workspaceId
+  const contextFilePath =
+    typeof raw.contextFilePath === 'string' && raw.contextFilePath.trim()
+      ? raw.contextFilePath.trim()
+      : null
+  return {
+    workspaceId,
+    terminalId,
+    agent,
+    launchedAt,
+    hostWorkspaceName,
+    ...(contextFilePath !== null ? { contextFilePath } : { contextFilePath: null })
+  }
+}
+
 function normalizeFeature(raw: unknown): FeatureGroup | null {
   if (!isRecord(raw)) return null
   const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : null
@@ -143,6 +171,7 @@ function normalizeFeature(raw: unknown): FeatureGroup | null {
     : []
   const branchRefs = normalizeBranchRefs(raw.branchRefs)
   const mrLinks = normalizeMrLinks(raw.mrLinks)
+  const crossAgent = normalizeCrossAgent(raw.crossAgent)
   const createdAt = typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now()
   const updatedAt = typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) ? raw.updatedAt : createdAt
   return {
@@ -153,6 +182,7 @@ function normalizeFeature(raw: unknown): FeatureGroup | null {
     mrLinks,
     workspaceIds,
     branchRefs,
+    crossAgent,
     createdAt,
     updatedAt
   }
@@ -257,6 +287,7 @@ export function createFeature(
     mrLinks,
     workspaceIds: dedupeStrings(input.workspaceIds ?? []),
     branchRefs: dedupeBranchRefs(input.branchRefs ?? []),
+    crossAgent: null,
     createdAt: now,
     updatedAt: now
   }
@@ -469,6 +500,30 @@ export function removeMrLinkFromFeature(
   const updated: FeatureGroup = {
     ...prev,
     mrLinks: prev.mrLinks.filter((l) => l.id !== linkId),
+    updatedAt: now
+  }
+  const features = [...state.features]
+  features[idx] = updated
+  return {
+    state: { ...state, features },
+    feature: updated
+  }
+}
+
+export function setFeatureCrossAgent(
+  state: FeatureHubStoredState,
+  featureId: string,
+  crossAgent: FeatureCrossAgent | null,
+  now = Date.now()
+): { state: FeatureHubStoredState; feature: FeatureGroup } {
+  const idx = state.features.findIndex((f) => f.id === featureId)
+  if (idx === -1) {
+    throw new Error(`未找到需求: ${featureId}`)
+  }
+  const prev = state.features[idx]
+  const updated: FeatureGroup = {
+    ...prev,
+    crossAgent,
     updatedAt: now
   }
   const features = [...state.features]

@@ -4,6 +4,12 @@
 // and Orca workspace/agent event subscriptions.
 import type { Disposable, HostErrorCode, OrcaWorkerApi } from 'orca/worker'
 import {
+  buildCrossRepoPrompt,
+  collectFeatureContext,
+  writeCrossRepoContextFile,
+  type ContextRepoTarget
+} from './context'
+import {
   collectGitStatuses,
   collectLocalBranches,
   isLocalHost,
@@ -14,7 +20,10 @@ import type {
   AgentState,
   AgentSummary,
   BatchCreateRepoResult,
+  CrossAgentTargetOption,
   DashboardSnapshot,
+  FeatureCrossAgent,
+  FeatureGroup,
   FeatureHubStoredState,
   FocusProjectSnapshot,
   FocusSummary,
@@ -38,6 +47,7 @@ import {
   removeMrLinkFromFeature,
   removeWorkspaceFromAllFeatures,
   saveState,
+  setFeatureCrossAgent,
   updateFeature
 } from './store'
 
@@ -468,6 +478,161 @@ export default function activate(orca: OrcaWorkerApi): void {
       focus: null
     }
     return { state: nextState, restoredCount }
+  }
+
+  async function resolveFeatureContextTargets(feature: FeatureGroup): Promise<{
+    targets: ContextRepoTarget[]
+    checkedOutTargets: CrossAgentTargetOption[]
+    fallbackTargets: CrossAgentTargetOption[]
+    availableTargets: CrossAgentTargetOption[]
+    defaultTargetWorkspaceId: string | null
+    wsById: Map<string, WorkspaceSnapshot>
+  }> {
+    const [projects, wsRes, focusedWorkspaceId] = await Promise.all([
+      fetchProjects(),
+      orca.host.call('workspace.list', { includeStatus: false }),
+      fetchFocusedWorkspaceId()
+    ])
+
+    const projectById = new Map<string, ProjectSnapshot>()
+    for (const project of projects) {
+      projectById.set(project.id, project)
+    }
+
+    const wsById = new Map<string, WorkspaceSnapshot>()
+    const workspaceList: WorkspaceSnapshot[] = []
+    const worktreeByProjectBranch = new Map<string, WorkspaceSnapshot>()
+
+    for (const raw of wsRes.workspaces ?? []) {
+      const project = raw.projectId ? projectById.get(raw.projectId) : undefined
+      const projectName = raw.project || project?.name || raw.name
+      const normalizedBranch = normalizeBranchName(raw.branch)
+      const ws: WorkspaceSnapshot = {
+        id: raw.id,
+        kind: raw.kind,
+        name: raw.name,
+        projectId: raw.projectId ?? null,
+        projectName,
+        path: raw.path,
+        branch: normalizedBranch,
+        hostId: raw.hostId ?? project?.hostId ?? null,
+        git: null,
+        agent: defaultAgentSummary(),
+        isFocused: focusedWorkspaceId !== null && raw.id === focusedWorkspaceId
+      }
+      wsById.set(ws.id, ws)
+      workspaceList.push(ws)
+      if (ws.kind === 'worktree' && ws.projectId && ws.branch) {
+        const key = branchRefKey(ws.projectId, ws.branch)
+        if (!worktreeByProjectBranch.has(key)) {
+          worktreeByProjectBranch.set(key, ws)
+        }
+      }
+    }
+
+    const targets: ContextRepoTarget[] = []
+    const checkedOutTargets: CrossAgentTargetOption[] = []
+    const fallbackTargets: CrossAgentTargetOption[] = []
+    const seenWorkspaceIds = new Set<string>()
+    const seenTargetOptionIds = new Set<string>()
+    const seenBranchKeys = new Set<string>()
+
+    const addCheckedOutWorkspace = (ws: WorkspaceSnapshot): void => {
+      if (seenWorkspaceIds.has(ws.id)) return
+      seenWorkspaceIds.add(ws.id)
+      const branch = ws.branch || ws.name
+      if (ws.projectId && ws.branch) {
+        seenBranchKeys.add(branchRefKey(ws.projectId, ws.branch))
+      }
+      targets.push({
+        key: `ws:${ws.id}`,
+        projectId: ws.projectId,
+        projectName: ws.projectName,
+        workspaceId: ws.id,
+        path: ws.path,
+        branch,
+        checkedOut: true,
+        hostId: ws.hostId
+      })
+      if (!seenTargetOptionIds.has(ws.id)) {
+        seenTargetOptionIds.add(ws.id)
+        checkedOutTargets.push({
+          workspaceId: ws.id,
+          label: `${ws.projectName} · ${branch}`,
+          projectName: ws.projectName,
+          branch: ws.branch
+        })
+      }
+    }
+
+    for (const wsId of feature.workspaceIds) {
+      const ws = wsById.get(wsId)
+      if (ws) {
+        addCheckedOutWorkspace(ws)
+      }
+    }
+
+    for (const ref of feature.branchRefs ?? []) {
+      const bKey = branchRefKey(ref.projectId, ref.branch)
+      if (seenBranchKeys.has(bKey)) continue
+
+      const matchedWs = worktreeByProjectBranch.get(bKey)
+      if (matchedWs) {
+        addCheckedOutWorkspace(matchedWs)
+        continue
+      }
+
+      const project = projectById.get(ref.projectId)
+      if (!project) continue
+      seenBranchKeys.add(bKey)
+      targets.push({
+        key: `ref:${bKey}`,
+        projectId: project.id,
+        projectName: project.name,
+        workspaceId: null,
+        path: project.path,
+        branch: ref.branch,
+        checkedOut: false,
+        hostId: project.hostId
+      })
+
+      const mainWsId =
+        findMainWorkspaceId(project, workspaceList) ??
+        workspaceList.find((w) => w.kind === 'worktree' && w.projectId === project.id)?.id ??
+        null
+      if (mainWsId && !seenTargetOptionIds.has(mainWsId)) {
+        const mainWs = wsById.get(mainWsId)
+        if (mainWs) {
+          seenTargetOptionIds.add(mainWsId)
+          fallbackTargets.push({
+            workspaceId: mainWs.id,
+            label: `${project.name}（主工作区 · ${mainWs.branch || mainWs.name}）`,
+            projectName: project.name,
+            branch: mainWs.branch
+          })
+        }
+      }
+    }
+
+    const availableTargets = [...checkedOutTargets, ...fallbackTargets]
+    const focusedCheckedOut =
+      focusedWorkspaceId && checkedOutTargets.some((t) => t.workspaceId === focusedWorkspaceId)
+        ? focusedWorkspaceId
+        : null
+    const defaultTargetWorkspaceId =
+      focusedCheckedOut ??
+      checkedOutTargets[0]?.workspaceId ??
+      fallbackTargets[0]?.workspaceId ??
+      null
+
+    return {
+      targets,
+      checkedOutTargets,
+      fallbackTargets,
+      availableTargets,
+      defaultTargetWorkspaceId,
+      wsById
+    }
   }
 
   // --- Request Handlers ---
@@ -1021,6 +1186,220 @@ export default function activate(orca: OrcaWorkerApi): void {
       await saveState(orca.storage, nextState)
       const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
       return { restoredCount, snapshot }
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('feature.previewContext', async (input) => {
+      const featureId = input.featureId?.trim()
+      if (!featureId) {
+        throw workerError('invalid_params', 'featureId 不能为空')
+      }
+      const current = await loadState(orca.storage)
+      const feature = current.features.find((f) => f.id === featureId)
+      if (!feature) {
+        throw workerError('invalid_params', `未找到需求: ${featureId}`)
+      }
+
+      const includeGit = input.includeGit ?? true
+      const includeConversations = input.includeConversations ?? true
+      const { targets, availableTargets, defaultTargetWorkspaceId } =
+        await resolveFeatureContextTargets(feature)
+
+      const summary = await collectFeatureContext(feature, targets, {
+        includeGit,
+        includeConversations
+      })
+      const initialBuilt = buildCrossRepoPrompt(summary, {
+        includeGit,
+        includeConversations
+      })
+      const contextFilePath = await writeCrossRepoContextFile(feature.id, initialBuilt.fullMarkdown)
+
+      return {
+        featureId: feature.id,
+        repoCount: summary.repoCount,
+        commitCount: summary.commitCount,
+        dirtyRepoCount: summary.dirtyRepoCount,
+        conversationCount: summary.conversationCount,
+        defaultTargetWorkspaceId,
+        availableTargets,
+        previewMarkdown: initialBuilt.fullMarkdown,
+        contextFilePath
+      }
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('feature.launchCrossAgent', async (input) => {
+      const featureId = input.featureId?.trim()
+      const agent = input.agent?.trim()
+      if (!featureId || !agent) {
+        throw workerError('invalid_params', 'featureId 和 agent 均不能为空')
+      }
+
+      const current = await loadState(orca.storage)
+      const feature = current.features.find((f) => f.id === featureId)
+      if (!feature) {
+        throw workerError('invalid_params', `未找到需求: ${featureId}`)
+      }
+
+      const includeGit = input.includeGit ?? true
+      const includeConversations = input.includeConversations ?? true
+      const userPrompt = input.userPrompt?.trim() || undefined
+
+      const { targets, checkedOutTargets, fallbackTargets, wsById } =
+        await resolveFeatureContextTargets(feature)
+
+      const requestedTargetId = input.targetWorkspaceId?.trim() || null
+      const targetWorkspaceId =
+        requestedTargetId ??
+        checkedOutTargets[0]?.workspaceId ??
+        fallbackTargets[0]?.workspaceId ??
+        null
+
+      if (!targetWorkspaceId) {
+        throw workerError('invalid_params', '该需求下暂无可用的宿主工作区，请先关联或检出至少一个仓库')
+      }
+      const targetWs = wsById.get(targetWorkspaceId)
+      if (!targetWs) {
+        throw workerError('invalid_params', `目标宿主工作区不存在或已离线: ${targetWorkspaceId}`)
+      }
+
+      const summary = await collectFeatureContext(feature, targets, {
+        includeGit,
+        includeConversations
+      })
+      const initialBuilt = buildCrossRepoPrompt(summary, {
+        userPrompt,
+        includeGit,
+        includeConversations
+      })
+      const contextFilePath = await writeCrossRepoContextFile(feature.id, initialBuilt.fullMarkdown)
+      const finalBuilt = buildCrossRepoPrompt(summary, {
+        userPrompt,
+        contextFilePath,
+        includeGit,
+        includeConversations
+      })
+
+      const launched = await orca.host.call('agent.launch', {
+        workspaceId: targetWorkspaceId,
+        agent,
+        prompt: finalBuilt.inlinePrompt
+      })
+
+      const crossAgent: FeatureCrossAgent = {
+        workspaceId: targetWorkspaceId,
+        terminalId: launched.terminalId ?? null,
+        agent,
+        launchedAt: Date.now(),
+        hostWorkspaceName: targetWs.branch
+          ? `${targetWs.projectName} · ${targetWs.branch}`
+          : targetWs.projectName,
+        contextFilePath
+      }
+
+      const { state: nextState, feature: updatedFeature } = setFeatureCrossAgent(
+        current,
+        feature.id,
+        crossAgent
+      )
+      await saveState(orca.storage, nextState)
+
+      // Best-effort focus on the newly launched terminal, falling back to opening the host workspace.
+      let focused = false
+      if (crossAgent.terminalId && orca.host.has('terminal.focus')) {
+        try {
+          const focusRes = await orca.host.call('terminal.focus', {
+            terminalId: crossAgent.terminalId
+          })
+          focused = Boolean(focusRes?.focused)
+        } catch (error) {
+          orca.log(`feature.launchCrossAgent: terminal.focus failed: ${normalizeErrorMessage(error)}`)
+        }
+      }
+      if (!focused) {
+        try {
+          await orca.host.call('workspace.open', { workspaceId: targetWorkspaceId })
+        } catch (error) {
+          orca.log(
+            `feature.launchCrossAgent: workspace.open fallback failed: ${normalizeErrorMessage(error)}`
+          )
+        }
+      }
+
+      const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
+      return {
+        feature: updatedFeature,
+        crossAgent,
+        contextFilePath,
+        snapshot
+      }
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('feature.focusCrossAgent', async (input) => {
+      const featureId = input.featureId?.trim()
+      if (!featureId) {
+        throw workerError('invalid_params', 'featureId 不能为空')
+      }
+      const current = await loadState(orca.storage)
+      const feature = current.features.find((f) => f.id === featureId)
+      if (!feature) {
+        throw workerError('invalid_params', `未找到需求: ${featureId}`)
+      }
+      const crossAgent = feature.crossAgent
+      if (!crossAgent) {
+        throw workerError('action_failed', '该需求尚未绑定跨仓智能体会话')
+      }
+
+      if (crossAgent.terminalId && orca.host.has('terminal.focus')) {
+        try {
+          const res = await orca.host.call('terminal.focus', {
+            terminalId: crossAgent.terminalId
+          })
+          if (res?.focused) {
+            return {
+              ok: true,
+              focusedTerminal: true,
+              fellBackToWorkspace: false,
+              message: `已切回跨仓会话（${crossAgent.agent} · ${crossAgent.hostWorkspaceName}）`
+            }
+          }
+        } catch (error) {
+          orca.log(`feature.focusCrossAgent: terminal.focus failed: ${normalizeErrorMessage(error)}`)
+        }
+      }
+
+      await orca.host.call('workspace.open', { workspaceId: crossAgent.workspaceId })
+      return {
+        ok: true,
+        focusedTerminal: false,
+        fellBackToWorkspace: true,
+        message: `原会话终端已关闭或不可聚焦，已切回宿主工作区「${crossAgent.hostWorkspaceName}」`
+      }
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('feature.clearCrossAgent', async (input) => {
+      const featureId = input.featureId?.trim()
+      if (!featureId) {
+        throw workerError('invalid_params', 'featureId 不能为空')
+      }
+      const current = await loadState(orca.storage)
+      let nextState: FeatureHubStoredState
+      let feature: FeatureGroup
+      try {
+        ;({ state: nextState, feature } = setFeatureCrossAgent(current, featureId, null))
+      } catch (error) {
+        throw workerError('invalid_params', normalizeErrorMessage(error))
+      }
+      await saveState(orca.storage, nextState)
+      const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
+      return { feature, snapshot }
     })
   )
 

@@ -529,4 +529,150 @@ describe('panel UI', () => {
     assert.deepEqual(view.refusals, [])
     await view.unmount()
   })
+
+  test('supports cross-repo context agent drawer, preview toggles, launch, focus switch, and unbind', async () => {
+    const previewInputs: unknown[] = []
+    const launchInputs: unknown[] = []
+    const focusInputs: unknown[] = []
+    const clearInputs: unknown[] = []
+
+    let snap = buildMockSnapshot()
+
+    const host = mockHost({
+      requests: {
+        'hub.snapshot': () => snap,
+        'feature.previewContext': (input) => {
+          previewInputs.push(input)
+          const includeGit = input.includeGit ?? true
+          const includeConversations = input.includeConversations ?? true
+          return {
+            featureId: input.featureId,
+            repoCount: 2,
+            commitCount: includeGit ? 5 : 0,
+            dirtyRepoCount: includeGit ? 1 : 0,
+            conversationCount: includeConversations ? 2 : 0,
+            defaultTargetWorkspaceId: 'ws-order',
+            availableTargets: [
+              {
+                workspaceId: 'ws-order',
+                label: 'order-service · feature/order-pay',
+                projectName: 'order-service',
+                branch: 'feature/order-pay'
+              },
+              {
+                workspaceId: 'ws-pay',
+                label: 'payment-service · feature/order-pay',
+                projectName: 'payment-service',
+                branch: 'feature/order-pay'
+              }
+            ],
+            previewMarkdown: `# 跨仓需求上下文：订单支付改造\nGit=${String(includeGit)} Conv=${String(includeConversations)}`,
+            contextFilePath: '/tmp/orca-feature-hub/feat-1-context.md'
+          }
+        },
+        'feature.launchCrossAgent': (input) => {
+          launchInputs.push(input)
+          const crossAgent = {
+            workspaceId: input.targetWorkspaceId || 'ws-order',
+            terminalId: 'term-cross-1',
+            agent: input.agent,
+            launchedAt: 1700001800000,
+            hostWorkspaceName: 'payment-service · feature/order-pay',
+            contextFilePath: '/tmp/orca-feature-hub/feat-1-context.md'
+          }
+          const updatedFeature: FeatureGroup = {
+            ...snap.features[0],
+            crossAgent
+          }
+          snap = {
+            ...snap,
+            features: [updatedFeature, ...snap.features.slice(1)]
+          }
+          return {
+            feature: updatedFeature,
+            crossAgent,
+            contextFilePath: crossAgent.contextFilePath,
+            snapshot: snap
+          }
+        },
+        'feature.focusCrossAgent': (input) => {
+          focusInputs.push(input)
+          return {
+            ok: true,
+            focusedTerminal: true,
+            fellBackToWorkspace: false,
+            message: '已切回跨仓会话（claude · payment-service · feature/order-pay）'
+          }
+        },
+        'feature.clearCrossAgent': (input) => {
+          clearInputs.push(input)
+          const updatedFeature: FeatureGroup = {
+            ...snap.features[0],
+            crossAgent: null
+          }
+          snap = {
+            ...snap,
+            features: [updatedFeature, ...snap.features.slice(1)]
+          }
+          return { feature: updatedFeature, snapshot: snap }
+        }
+      }
+    })
+
+    const view = await mount(panel, { host })
+
+    // Open inline cross-repo context agent drawer on feature card
+    await view.press({ text: '跨仓智能体' })
+    assert.equal(previewInputs.length, 1)
+    assert.ok(view.find({ text: '5 条提交' }))
+    assert.ok(view.find({ text: '1 仓有改动' }))
+    assert.ok(view.find({ text: '2 条历史对话' }))
+
+    // Toggle Git context option -> re-fetches preview
+    await view.toggle({ label: '带入各仓 Git 提交与改动' })
+    assert.equal(previewInputs.length, 2)
+    assert.ok(view.find({ text: '0 条提交' }))
+    await view.toggle({ label: '带入各仓 Git 提交与改动' })
+    assert.equal(previewInputs.length, 3)
+
+    // Toggle preview Markdown code block
+    await view.press({ text: '预览上下文' })
+    assert.ok(view.find({ text: /跨仓需求上下文：订单支付改造/ }))
+    await view.press({ text: '收起上下文' })
+
+    // Select agent, host workspace, enter prompt, and launch
+    await view.select({ label: '选择智能体' }, 'claude')
+    await view.select({ label: '宿主工作区' }, 'ws-pay')
+    await view.type({ label: '本次任务说明（可选）' }, '联合调试两仓回调接口', { replace: true })
+    await view.press({ text: '带上下文启动' })
+
+    assert.deepEqual(launchInputs, [
+      {
+        featureId: 'feat-1',
+        targetWorkspaceId: 'ws-pay',
+        agent: 'claude',
+        userPrompt: '联合调试两仓回调接口',
+        includeGit: true,
+        includeConversations: true
+      }
+    ])
+
+    // Bound crossAgent strip appears with one-click focus and unbind
+    assert.ok(view.find({ text: '切回跨仓会话' }))
+    assert.ok(view.find({ text: 'claude' }))
+
+    await view.press({ text: '切回跨仓会话' })
+    assert.deepEqual(focusInputs, [{ featureId: 'feat-1' }])
+    assert.ok(view.find({ text: /已切回跨仓会话/ }))
+
+    // Unbind cross-repo agent session
+    await view.press({ label: '解绑跨仓会话 订单支付改造' })
+    assert.deepEqual(clearInputs, [{ featureId: 'feat-1' }])
+    assert.equal(view.find({ text: '切回跨仓会话' }), null)
+
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.warnings, [])
+    assert.deepEqual(view.refusals, [])
+    await view.unmount()
+  })
 })

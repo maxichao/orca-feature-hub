@@ -208,6 +208,49 @@ export default defineCheck({
       'statusBar.update': { ok: true }
     }
   },
+  crossAgentActiveAndDrawer: {
+    persisted: {
+      plugin: {
+        'hub.crossAgentDrawerFeatureId': 'feat-order-sync'
+      }
+    },
+    storage: {
+      [STORAGE_KEY]: {
+        version: 1,
+        focus: null,
+        features: [
+          {
+            id: 'feat-order-sync',
+            name: '订单支付联调',
+            status: 'in-progress',
+            notes: '涉及订单中心与支付网关，联调幂等回调与状态机。',
+            mrLinks: [
+              { id: 'mr-1', label: 'order-service !42', url: 'https://git.example.com/team/order-service/-/merge_requests/42' }
+            ],
+            workspaceIds: ['ws-order-1', 'ws-pay-1'],
+            branchRefs: [],
+            crossAgent: {
+              workspaceId: 'ws-order-1',
+              terminalId: 'term-cross-1',
+              agent: 'antigravity',
+              launchedAt: 1700001800000,
+              hostWorkspaceName: 'order-service · feature/order-sync',
+              contextFilePath: '/tmp/orca-feature-hub/feat-order-sync-context.md'
+            },
+            createdAt: 1700000000000,
+            updatedAt: 1700001800000
+          }
+        ]
+      }
+    },
+    results: {
+      'project.list': { projects: baseProjects, truncated: false },
+      'workspace.list': { workspaces: baseWorkspaces, truncated: false },
+      'workspace.readContext': { workspaceId: 'ws-order-1', branch: 'feature/order-sync', displayName: 'order-service', terminals: [] },
+      'agents.list': { agents: [{ terminalId: 'term-cross-1', title: 'Antigravity', agent: 'antigravity', state: 'working', stateStartedAt: 1700001800000 }] },
+      'statusBar.update': { ok: true }
+    }
+  },
   fiftyReposScale: {
     storage: {
       [STORAGE_KEY]: {

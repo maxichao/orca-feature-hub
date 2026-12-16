@@ -10,6 +10,7 @@ import {
   collectFeatureContext,
   collectOrcaConversations,
   collectRepoGitContext,
+  MAX_CHAT_CLI_PROMPT_CHARS,
   parseOrcaWorktreePsJson,
   writeCrossRepoContextFile,
   type ContextRepoTarget
@@ -33,6 +34,35 @@ import {
   STORAGE_KEY
 } from './store'
 import * as main from './worker'
+import {
+  capChatCliPrompt,
+  launchAgentWithSurface,
+  parseOrcaAgentLaunchJson,
+  setOrcaCliExecutor
+} from './worker'
+
+function assertStrictJson(value: unknown, path = '$'): void {
+  assert.notEqual(value, undefined, `unexpected undefined at ${path}`)
+  if (value === null) return
+  const t = typeof value
+  if (t === 'string' || t === 'boolean') return
+  if (t === 'number') {
+    assert.ok(Number.isFinite(value), `non-finite number at ${path}`)
+    return
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, idx) => assertStrictJson(item, `${path}[${idx}]`))
+    return
+  }
+  if (t === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      assert.notEqual(v, undefined, `unexpected undefined property ${path}.${k}`)
+      assertStrictJson(v, `${path}.${k}`)
+    }
+    return
+  }
+  assert.fail(`non-JSON value type "${t}" at ${path}`)
+}
 
 type MockProject = {
   id: string
@@ -540,6 +570,36 @@ describe('store and auto-grouping', () => {
     assert.equal(loaded.features[0].crossAgent, null)
     assert.equal(loaded.features[0].mrLinks.length, 1)
 
+    // V0.2.0 persisted crossAgent without surface/sessionId defaults safely to terminal
+    const v020State = normalizeStoredState({
+      version: 1,
+      focus: null,
+      features: [
+        {
+          id: 'feat-v020',
+          name: 'V020旧跨仓会话',
+          status: 'in-progress',
+          notes: '',
+          mrLinks: [],
+          workspaceIds: ['ws-1'],
+          branchRefs: [],
+          crossAgent: {
+            workspaceId: 'ws-1',
+            terminalId: 'term-legacy',
+            agent: 'antigravity',
+            launchedAt: 1700000001000,
+            hostWorkspaceName: 'order-service · feature/a'
+          },
+          createdAt: 1700000000000,
+          updatedAt: 1700000001000
+        }
+      ]
+    })
+    assert.equal(v020State.features[0].crossAgent?.surface, 'terminal')
+    assert.equal(v020State.features[0].crossAgent?.sessionId, null)
+    assert.equal(v020State.features[0].crossAgent?.terminalId, 'term-legacy')
+    assertStrictJson(v020State)
+
     const malformed = normalizeStoredState({
       version: 99,
       features: [
@@ -1042,80 +1102,144 @@ describe('worker integration', () => {
     await worker.deactivate()
   })
 
-  test('forwards workspace.open & agent.launch and reacts to workspace/agent events', async () => {
+  test('forwards workspace.open & agent.launch (chat and terminal surfaces) and reacts to workspace/agent events', async () => {
     const projects = createFixtureProjects()
     const workspaces = createFixtureWorkspaces()
-    const host = mockHost({
-      storage: {
-        [STORAGE_KEY]: {
-          version: 1,
-          focus: null,
-          features: [
-            {
-              id: 'feat-1',
-              name: '订单联调',
-              status: 'in-progress',
-              notes: '',
-              mrLinks: [],
-              workspaceIds: ['ws-order-sync', 'ws-pay-sync'],
-              createdAt: 1,
-              updatedAt: 1
-            }
-          ]
+    const cliCalls: { args: string[]; timeoutMs: number }[] = []
+    const focusedTerminals: string[] = []
+    const openedWorkspaces: string[] = []
+
+    setOrcaCliExecutor(async (args, timeoutMs) => {
+      cliCalls.push({ args: [...args], timeoutMs })
+      return JSON.stringify({
+        ok: true,
+        result: {
+          launch: {
+            outcome: { kind: 'structured', handle: 'chat-handle-1' },
+            sessionId: 'sess-chat-101'
+          }
         }
-      },
-      results: {
-        'project.list': () => ({ projects, truncated: false }),
-        'workspace.list': () => ({ workspaces, truncated: false }),
-        'workspace.readContext': () => null,
-        'agents.list': () => ({ agents: [] }),
-        'statusBar.update': () => ({ ok: true }),
-        'workspace.open': () => ({ opened: true }),
-        'agent.launch': () => ({ terminalId: 'term-99' })
-      }
+      })
     })
 
-    const worker = await mountWorker(main, { host })
+    try {
+      const host = mockHost({
+        storage: {
+          [STORAGE_KEY]: {
+            version: 1,
+            focus: null,
+            features: [
+              {
+                id: 'feat-1',
+                name: '订单联调',
+                status: 'in-progress',
+                notes: '',
+                mrLinks: [],
+                workspaceIds: ['ws-order-sync', 'ws-pay-sync'],
+                createdAt: 1,
+                updatedAt: 1
+              }
+            ]
+          }
+        },
+        results: {
+          'project.list': () => ({ projects, truncated: false }),
+          'workspace.list': () => ({ workspaces, truncated: false }),
+          'workspace.readContext': () => null,
+          'agents.list': () => ({ agents: [] }),
+          'statusBar.update': () => ({ ok: true }),
+          'workspace.open': (params: { workspaceId: string }) => {
+            openedWorkspaces.push(params.workspaceId)
+            return { opened: true }
+          },
+          'terminal.focus': (params: { terminalId: string }) => {
+            focusedTerminals.push(params.terminalId)
+            return { focused: true }
+          },
+          'agent.launch': () => ({ terminalId: 'term-99' })
+        }
+      })
 
-    assert.deepEqual(await worker.request('workspace.open', { workspaceId: 'ws-order-sync' }), {
-      opened: true
-    })
-    assert.deepEqual(
-      await worker.request('agent.launch', {
+      const worker = await mountWorker(main, { host })
+
+      const openRes = await worker.request('workspace.open', { workspaceId: 'ws-order-sync' })
+      assert.deepEqual(openRes, { opened: true })
+      assertStrictJson(openRes)
+
+      // 1. Per-repo agent.launch defaults to 'chat' surface via Orca CLI
+      const chatRes = await worker.request('agent.launch', {
         workspaceId: 'ws-order-sync',
         agent: 'antigravity',
         prompt: '检查订单接口'
-      }),
-      { terminalId: 'term-99' }
-    )
-    assert.deepEqual(host.callsOf('agent.launch'), [
-      { workspaceId: 'ws-order-sync', agent: 'antigravity', prompt: '检查订单接口' }
-    ])
+      })
+      assertStrictJson(chatRes)
+      assert.equal(chatRes.surface, 'chat')
+      assert.equal(chatRes.terminalId, null)
+      assert.equal(chatRes.sessionId, 'sess-chat-101')
+      assert.equal(chatRes.fellBackToTerminal, false)
+      assert.equal(cliCalls.length, 1)
+      assert.deepEqual(cliCalls[0].args, [
+        'agent',
+        'launch',
+        '--agent',
+        'antigravity',
+        '--worktree',
+        'id:ws-order-sync',
+        '--surface',
+        'chat',
+        '--prompt',
+        '检查订单接口',
+        '--focus',
+        '--json'
+      ])
+      assert.equal(cliCalls[0].timeoutMs, 15000)
+      assert.equal(host.callsOf('agent.launch').length, 0)
+      assert.deepEqual(openedWorkspaces, ['ws-order-sync', 'ws-order-sync'])
 
-    // Agent status event triggers hub.updated push
-    const postsBefore = worker.posts.length
-    await worker.emit('agent.status.changed', {
-      workspaceId: 'ws-order-sync',
-      workspaceListId: 'ws-order-sync',
-      paneKey: 'pane-1',
-      state: 'working',
-      receivedAt: Date.now()
-    })
-    assert.ok(worker.posts.length > postsBefore)
-    assert.equal(worker.posts[worker.posts.length - 1].event, 'hub.updated')
+      // 2. Per-repo agent.launch with surface: 'terminal' uses native Host API + terminal.focus
+      const termRes = await worker.request('agent.launch', {
+        workspaceId: 'ws-order-sync',
+        agent: 'claude',
+        prompt: '修复支付回调',
+        surface: 'terminal'
+      })
+      assertStrictJson(termRes)
+      assert.equal(termRes.surface, 'terminal')
+      assert.equal(termRes.terminalId, 'term-99')
+      assert.equal(termRes.sessionId, null)
+      assert.equal(termRes.fellBackToTerminal, false)
+      assert.deepEqual(host.callsOf('agent.launch'), [
+        { workspaceId: 'ws-order-sync', agent: 'claude', prompt: '修复支付回调' }
+      ])
+      assert.deepEqual(focusedTerminals, ['term-99'])
 
-    // Workspace removed event prunes workspaceId from feature & broadcasts update
-    await worker.emit('workspace.removed', {
-      workspaceId: 'ws-pay-sync',
-      workspaceListId: 'ws-pay-sync',
-      kind: 'worktree',
-      path: '/fake/wt/pay-sync'
-    })
-    const stored = host.data().storage[STORAGE_KEY] as FeatureHubStoredState
-    assert.deepEqual(stored.features[0].workspaceIds, ['ws-order-sync'])
-    assert.deepEqual(worker.refusals, [])
+      // Agent status event triggers hub.updated push
+      const postsBefore = worker.posts.length
+      await worker.emit('agent.status.changed', {
+        workspaceId: 'ws-order-sync',
+        workspaceListId: 'ws-order-sync',
+        paneKey: 'pane-1',
+        state: 'working',
+        receivedAt: Date.now()
+      })
+      assert.ok(worker.posts.length > postsBefore)
+      assert.equal(worker.posts[worker.posts.length - 1].event, 'hub.updated')
 
-    await worker.deactivate()
+      // Workspace removed event prunes workspaceId from feature & broadcasts update
+      await worker.emit('workspace.removed', {
+        workspaceId: 'ws-pay-sync',
+        workspaceListId: 'ws-pay-sync',
+        kind: 'worktree',
+        path: '/fake/wt/pay-sync'
+      })
+      const stored = host.data().storage[STORAGE_KEY] as FeatureHubStoredState
+      assert.deepEqual(stored.features[0].workspaceIds, ['ws-order-sync'])
+      assert.deepEqual(worker.refusals, [])
+
+      await worker.deactivate()
+    } finally {
+      setOrcaCliExecutor(null)
+    }
   })
 
   test('cross-repo context: collects real multi-repo git context (checked-out + un-checked-out), parses Orca CLI conversations with fallback, truncates prompt, and writes temp snapshot', async () => {
@@ -1334,10 +1458,212 @@ describe('worker integration', () => {
     }
   })
 
-  test('worker cross-agent handlers: previewContext, launchCrossAgent, focusCrossAgent (live & fallback), and clearCrossAgent', async () => {
+  test('launchAgentWithSurface: handles chat structured launch, terminal fallback, chat refusal, prompt capping, and JSON parsing', async () => {
+    const opened: string[] = []
+    const focused: string[] = []
+    const hostCalls: unknown[] = []
+    const fakeHost = {
+      has: (method: string) => method === 'terminal.focus',
+      call: (async (method: string, params?: Record<string, unknown>) => {
+        hostCalls.push({ method, params })
+        if (method === 'workspace.open') {
+          opened.push(String(params?.workspaceId ?? ''))
+          return { opened: true }
+        }
+        if (method === 'terminal.focus') {
+          focused.push(String(params?.terminalId ?? ''))
+          return { focused: true }
+        }
+        if (method === 'agent.launch') {
+          return { terminalId: 'term-native-1' }
+        }
+        throw new Error(`unexpected host method ${method}`)
+      }) as Parameters<typeof launchAgentWithSurface>[1]['host']['call']
+    }
+
+    // 1. Prompt cap keeps argv safely under 4500 chars
+    const hugePrompt = 'A'.repeat(6000)
+    const capped = capChatCliPrompt(hugePrompt)
+    assert.ok(capped && capped.length <= MAX_CHAT_CLI_PROMPT_CHARS && capped.length < 4500)
+
+    // 2. Chat mode with structured outcome records surface='chat', sessionId, terminalId=null
+    let capturedArgs: string[] = []
+    const structuredRes = await launchAgentWithSurface(
+      {
+        workspaceId: 'ws-1',
+        workspacePath: '/repos/order',
+        agent: 'codex',
+        prompt: hugePrompt,
+        surface: 'chat',
+        focus: true
+      },
+      {
+        host: fakeHost,
+        execOrcaCli: async (args) => {
+          capturedArgs = [...args]
+          return JSON.stringify({
+            ok: true,
+            result: {
+              launch: {
+                outcome: { kind: 'structured', handle: 'handle-chat-9' },
+                orcaSessionId: 'orca_session_id:chat-9'
+              }
+            }
+          })
+        }
+      }
+    )
+    assertStrictJson(structuredRes)
+    assert.equal(structuredRes.surface, 'chat')
+    assert.equal(structuredRes.terminalId, null)
+    assert.equal(structuredRes.sessionId, 'orca_session_id:chat-9')
+    assert.equal(structuredRes.fellBackToTerminal, false)
+    assert.equal(capturedArgs[0], 'agent')
+    assert.equal(capturedArgs[1], 'launch')
+    assert.ok(capturedArgs.includes('--surface'))
+    assert.equal(capturedArgs[capturedArgs.indexOf('--surface') + 1], 'chat')
+    assert.equal(capturedArgs[capturedArgs.indexOf('--worktree') + 1], 'id:ws-1')
+    assert.ok(capturedArgs.includes('--focus'))
+    assert.ok(capturedArgs.includes('--json'))
+    const promptArg = capturedArgs[capturedArgs.indexOf('--prompt') + 1]
+    assert.ok(promptArg.length < 4500)
+    assert.deepEqual(opened, ['ws-1'])
+
+    // 3. Chat mode falling back to terminal records surface='terminal', terminalId, and helpful note
+    const fallbackRes = await launchAgentWithSurface(
+      {
+        workspaceId: 'ws-2',
+        agent: 'cursor',
+        surface: 'chat',
+        focus: true
+      },
+      {
+        host: fakeHost,
+        execOrcaCli: async () =>
+          JSON.stringify({
+            ok: true,
+            result: {
+              launch: {
+                outcome: { kind: 'terminal', handle: 'term-fb-12' },
+                receipt: { detail: 'chat unavailable on ssh host' }
+              }
+            }
+          })
+      }
+    )
+    assertStrictJson(fallbackRes)
+    assert.equal(fallbackRes.surface, 'terminal')
+    assert.equal(fallbackRes.terminalId, 'term-fb-12')
+    assert.equal(fallbackRes.fellBackToTerminal, true)
+    assert.match(fallbackRes.message, /CLI \(终端\) 模式/)
+    assert.match(fallbackRes.message, /chat unavailable on ssh host/)
+    assert.deepEqual(focused, ['term-fb-12'])
+
+    // 4. Explicit refusal on non-zero CLI exit with JSON stdout gives clear Chinese guidance
+    await assert.rejects(
+      () =>
+        launchAgentWithSurface(
+          {
+            workspaceId: 'ws-3',
+            agent: 'cursor',
+            surface: 'chat',
+            focus: true
+          },
+          {
+            host: fakeHost,
+            execOrcaCli: async () => {
+              const err = new Error('Command failed') as Error & { stdout?: string }
+              err.stdout = JSON.stringify({
+                ok: false,
+                error: {
+                  code: 'surface_unsupported',
+                  message: 'Agent "cursor" cannot open as a chat on this host'
+                }
+              })
+              throw err
+            }
+          }
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof Error)
+        assert.match(err.message, /不支持聊天 \(Chat\) 模式/)
+        assert.match(err.message, /CLI \(终端\) 模式/)
+        return true
+      }
+    )
+
+    // 5. Explicit refusal returned with exit code 0 (`ok: false`) also gives clear Chinese guidance
+    await assert.rejects(
+      () =>
+        launchAgentWithSurface(
+          {
+            workspaceId: 'ws-3',
+            agent: 'codex',
+            surface: 'chat',
+            focus: false
+          },
+          {
+            host: fakeHost,
+            execOrcaCli: async () =>
+              JSON.stringify({
+                ok: false,
+                error: {
+                  code: 'action_failed',
+                  message: 'Chat surface is not supported for this agent'
+                }
+              })
+          }
+        ),
+      /不支持聊天 \(Chat\) 模式.*CLI \(终端\) 模式/
+    )
+
+    // 6. Parser handles malformed strings safely
+    assert.equal(parseOrcaAgentLaunchJson('not json at all'), null)
+  })
+
+  test('worker cross-agent handlers: previewContext, launchCrossAgent (chat & terminal), focusCrossAgent (chat, live terminal & fallback), and clearCrossAgent', async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), 'feature-hub-v02-worker-'))
-    const prevOrcaCli = process.env.ORCA_CLI_COMMAND
-    process.env.ORCA_CLI_COMMAND = join(tempRoot, 'nonexistent-orca-bin')
+    const cliCalls: { args: string[]; timeoutMs: number }[] = []
+    let chatCliMode: 'structured' | 'fallback-terminal' | 'refuse' = 'structured'
+
+    setOrcaCliExecutor(async (args, timeoutMs) => {
+      cliCalls.push({ args: [...args], timeoutMs })
+      if (args[0] === 'worktree') {
+        return JSON.stringify({ ok: true, result: { worktrees: [] } })
+      }
+      if (chatCliMode === 'refuse') {
+        const err = new Error('exit 1') as Error & { stdout?: string }
+        err.stdout = JSON.stringify({
+          ok: false,
+          error: {
+            code: 'chat_unsupported',
+            message: 'Agent does not support chat surface here'
+          }
+        })
+        throw err
+      }
+      if (chatCliMode === 'fallback-terminal') {
+        return JSON.stringify({
+          ok: true,
+          result: {
+            launch: {
+              outcome: { kind: 'terminal', handle: 'term-fallback-88' },
+              receipt: { detail: 'host fell back to terminal' }
+            }
+          }
+        })
+      }
+      return JSON.stringify({
+        ok: true,
+        result: {
+          launch: {
+            outcome: { kind: 'structured', handle: 'chat-handle-77' },
+            sessionId: 'sess-cross-77'
+          }
+        }
+      })
+    })
+
     try {
       const orderDir = initTempGitRepo(tempRoot, 'order-service', 'release')
       runGitSync(orderDir, ['checkout', '-b', 'feature/pay-link'])
@@ -1430,6 +1756,7 @@ describe('worker integration', () => {
 
       // 1. Preview context returns counts, default target, available targets, markdown, and temp path
       const preview = await worker.request('feature.previewContext', { featureId: 'feat-cross' })
+      assertStrictJson(preview)
       assert.equal(preview.featureId, 'feat-cross')
       assert.equal(preview.repoCount, 2)
       assert.equal(preview.commitCount, 1)
@@ -1442,16 +1769,87 @@ describe('worker integration', () => {
       assert.match(preview.previewMarkdown, /payment-service/)
       assert.ok(preview.contextFilePath)
 
-      // 2. Launch cross-repo agent combines context, persists crossAgent, and focuses terminal
-      const launched = await worker.request('feature.launchCrossAgent', {
+      // 2. Launch cross-repo agent in default 'chat' mode via Orca CLI
+      const launchedChat = await worker.request('feature.launchCrossAgent', {
         featureId: 'feat-cross',
         agent: 'antigravity',
+        surface: 'chat',
         userPrompt: '继续推进支付回调对接'
       })
-      assert.equal(launched.crossAgent.workspaceId, 'ws-order-1')
-      assert.equal(launched.crossAgent.terminalId, 'term-cross-77')
-      assert.equal(launched.crossAgent.agent, 'antigravity')
-      assert.ok(launched.contextFilePath)
+      assertStrictJson(launchedChat)
+      assert.equal(launchedChat.crossAgent.workspaceId, 'ws-order-1')
+      assert.equal(launchedChat.crossAgent.surface, 'chat')
+      assert.equal(launchedChat.crossAgent.sessionId, 'sess-cross-77')
+      assert.equal(launchedChat.crossAgent.terminalId, null)
+      assert.equal(launchedChat.crossAgent.agent, 'antigravity')
+      assert.equal(launchedChat.fellBackToTerminal, false)
+      assert.ok(launchedChat.contextFilePath)
+      assert.equal(launchedAgents.length, 0)
+
+      const launchCliCall = cliCalls.find((c) => c.args[0] === 'agent' && c.args[1] === 'launch')
+      assert.ok(launchCliCall)
+      assert.equal(launchCliCall.args[2], '--agent')
+      assert.equal(launchCliCall.args[3], 'antigravity')
+      assert.equal(launchCliCall.args[4], '--worktree')
+      assert.equal(launchCliCall.args[5], 'id:ws-order-1')
+      assert.equal(launchCliCall.args[6], '--surface')
+      assert.equal(launchCliCall.args[7], 'chat')
+      assert.equal(launchCliCall.args[8], '--prompt')
+      assert.match(launchCliCall.args[9], /订单支付联动/)
+      assert.match(launchCliCall.args[9], /继续推进支付回调对接/)
+      assert.ok(launchCliCall.args[9].length < 4500)
+      assert.equal(launchCliCall.args[10], '--focus')
+      assert.equal(launchCliCall.args[11], '--json')
+      assert.deepEqual(openedWorkspaces, ['ws-order-1'])
+
+      // Verify persisted chat crossAgent in storage:own
+      const storedAfterChat = host.data().storage[STORAGE_KEY] as FeatureHubStoredState
+      assert.equal(storedAfterChat.features[0].crossAgent?.surface, 'chat')
+      assert.equal(storedAfterChat.features[0].crossAgent?.sessionId, 'sess-cross-77')
+      assert.equal(storedAfterChat.features[0].crossAgent?.terminalId, null)
+
+      // 3. focusCrossAgent for chat session opens workspace cleanly without terminal.focus
+      const focusedChat = await worker.request('feature.focusCrossAgent', {
+        featureId: 'feat-cross'
+      })
+      assertStrictJson(focusedChat)
+      assert.deepEqual(focusedChat, {
+        ok: true,
+        focusedTerminal: false,
+        fellBackToWorkspace: false,
+        message: '已切换到跨仓聊天所在工作区'
+      })
+      assert.deepEqual(focusedTerminals, [])
+      assert.deepEqual(openedWorkspaces, ['ws-order-1', 'ws-order-1'])
+
+      // 4. Chat mode refusal propagates clear Chinese error message
+      chatCliMode = 'refuse'
+      await assert.rejects(
+        () =>
+          worker.request('feature.launchCrossAgent', {
+            featureId: 'feat-cross',
+            agent: 'cursor',
+            surface: 'chat'
+          }),
+        /不支持聊天 \(Chat\) 模式.*CLI \(终端\) 模式/
+      )
+
+      // 5. Launch cross-repo agent in 'terminal' mode uses native Host API + terminal.focus
+      openedWorkspaces.length = 0
+      const launchedTerm = await worker.request('feature.launchCrossAgent', {
+        featureId: 'feat-cross',
+        agent: 'antigravity',
+        surface: 'terminal',
+        userPrompt: '继续推进支付回调对接'
+      })
+      assertStrictJson(launchedTerm)
+      assert.equal(launchedTerm.crossAgent.workspaceId, 'ws-order-1')
+      assert.equal(launchedTerm.crossAgent.terminalId, 'term-cross-77')
+      assert.equal(launchedTerm.crossAgent.surface, 'terminal')
+      assert.equal(launchedTerm.crossAgent.sessionId, null)
+      assert.equal(launchedTerm.crossAgent.agent, 'antigravity')
+      assert.equal(launchedTerm.fellBackToTerminal, false)
+      assert.ok(launchedTerm.contextFilePath)
       assert.equal(launchedAgents.length, 1)
       assert.equal(launchedAgents[0].workspaceId, 'ws-order-1')
       assert.equal(launchedAgents[0].agent, 'antigravity')
@@ -1460,41 +1858,46 @@ describe('worker integration', () => {
       assert.deepEqual(focusedTerminals, ['term-cross-77'])
       assert.deepEqual(openedWorkspaces, [])
 
-      // Verify persisted in storage:own
-      const storedAfterLaunch = host.data().storage[STORAGE_KEY] as FeatureHubStoredState
-      assert.equal(storedAfterLaunch.features[0].crossAgent?.terminalId, 'term-cross-77')
-      assert.equal(storedAfterLaunch.features[0].crossAgent?.workspaceId, 'ws-order-1')
+      // Verify persisted terminal crossAgent in storage:own
+      const storedAfterTerm = host.data().storage[STORAGE_KEY] as FeatureHubStoredState
+      assert.equal(storedAfterTerm.features[0].crossAgent?.terminalId, 'term-cross-77')
+      assert.equal(storedAfterTerm.features[0].crossAgent?.surface, 'terminal')
+      assert.equal(storedAfterTerm.features[0].crossAgent?.sessionId, null)
 
-      // 3. focusCrossAgent focuses live terminal directly
+      // 6. focusCrossAgent focuses live terminal directly
       const focusedLive = await worker.request('feature.focusCrossAgent', {
         featureId: 'feat-cross'
       })
+      assertStrictJson(focusedLive)
       assert.equal(focusedLive.ok, true)
       assert.equal(focusedLive.focusedTerminal, true)
       assert.equal(focusedLive.fellBackToWorkspace, false)
 
-      // 4. focusCrossAgent falls back to workspace.open when terminal.focus returns false
+      // 7. focusCrossAgent falls back to workspace.open when terminal.focus returns false
       focusTerminalBehavior = 'false'
       const focusedFallbackFalse = await worker.request('feature.focusCrossAgent', {
         featureId: 'feat-cross'
       })
+      assertStrictJson(focusedFallbackFalse)
       assert.equal(focusedFallbackFalse.ok, true)
       assert.equal(focusedFallbackFalse.focusedTerminal, false)
       assert.equal(focusedFallbackFalse.fellBackToWorkspace, true)
       assert.deepEqual(openedWorkspaces, ['ws-order-1'])
 
-      // 5. focusCrossAgent falls back to workspace.open when terminal.focus throws
+      // 8. focusCrossAgent falls back to workspace.open when terminal.focus throws
       focusTerminalBehavior = 'throw'
       const focusedFallbackThrow = await worker.request('feature.focusCrossAgent', {
         featureId: 'feat-cross'
       })
+      assertStrictJson(focusedFallbackThrow)
       assert.equal(focusedFallbackThrow.ok, true)
       assert.equal(focusedFallbackThrow.focusedTerminal, false)
       assert.equal(focusedFallbackThrow.fellBackToWorkspace, true)
       assert.deepEqual(openedWorkspaces, ['ws-order-1', 'ws-order-1'])
 
-      // 6. clearCrossAgent resets crossAgent to null and persists
+      // 9. clearCrossAgent resets crossAgent to null and persists
       const cleared = await worker.request('feature.clearCrossAgent', { featureId: 'feat-cross' })
+      assertStrictJson(cleared)
       assert.equal(cleared.feature.crossAgent, null)
       const storedAfterClear = host.data().storage[STORAGE_KEY] as FeatureHubStoredState
       assert.equal(storedAfterClear.features[0].crossAgent, null)
@@ -1506,11 +1909,7 @@ describe('worker integration', () => {
       assert.deepEqual(worker.refusals, [])
       await worker.deactivate()
     } finally {
-      if (prevOrcaCli === undefined) {
-        delete process.env.ORCA_CLI_COMMAND
-      } else {
-        process.env.ORCA_CLI_COMMAND = prevOrcaCli
-      }
+      setOrcaCliExecutor(null)
       rmSync(tempRoot, { recursive: true, force: true })
     }
   })

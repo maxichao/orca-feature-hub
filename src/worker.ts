@@ -6,8 +6,12 @@ import type { Disposable, HostErrorCode, OrcaWorkerApi } from 'orca/worker'
 import {
   buildCrossRepoPrompt,
   collectFeatureContext,
+  defaultExecOrcaCli,
+  MAX_CHAT_CLI_PROMPT_CHARS,
   writeCrossRepoContextFile,
-  type ContextRepoTarget
+  type ContextRepoTarget,
+  type OrcaCliError,
+  type OrcaCliExecFn
 } from './context'
 import {
   collectGitStatuses,
@@ -19,6 +23,7 @@ import {
 import type {
   AgentState,
   AgentSummary,
+  AgentSurface,
   BatchCreateRepoResult,
   CrossAgentTargetOption,
   DashboardSnapshot,
@@ -54,8 +59,365 @@ import {
 const STATUS_BAR_ID = 'focus-status'
 const GIT_CACHE_TTL_MS = 5000
 const BRANCH_CACHE_TTL_MS = 5000
+const AGENT_CHAT_LAUNCH_TIMEOUT_MS = 15000
 
 const activeDisposables: Disposable[] = []
+let activeOrcaCliExec: OrcaCliExecFn = defaultExecOrcaCli
+
+export function setOrcaCliExecutor(exec: OrcaCliExecFn | null): void {
+  activeOrcaCliExec = exec ?? defaultExecOrcaCli
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
+function normalizeSurfaceParam(surface: unknown): AgentSurface {
+  if (surface === undefined || surface === null) return 'chat'
+  if (surface === 'chat' || surface === 'terminal') return surface
+  throw workerError('invalid_params', 'surface 仅支持 chat 或 terminal')
+}
+
+export function capChatCliPrompt(
+  prompt: string | undefined,
+  maxChars = MAX_CHAT_CLI_PROMPT_CHARS
+): string | undefined {
+  const trimmed = prompt?.trim()
+  if (!trimmed) return undefined
+  if (trimmed.length <= maxChars) return trimmed
+  const suffix = '\n…（已截断）'
+  const keep = Math.max(0, maxChars - suffix.length)
+  return `${trimmed.slice(0, keep).trimEnd()}${suffix}`
+}
+
+export type ParsedOrcaAgentLaunchJson =
+  | {
+      ok: false
+      code: string | null
+      message: string
+    }
+  | {
+      ok: true
+      outcomeKind: 'structured' | 'terminal' | null
+      terminalId: string | null
+      sessionId: string | null
+      receiptDetail: string | null
+    }
+
+function tryParseJsonObject(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    return isRecord(parsed) ? parsed : null
+  } catch {
+    const firstBrace = trimmed.indexOf('{')
+    const lastBrace = trimmed.lastIndexOf('}')
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed.slice(firstBrace, lastBrace + 1))
+        return isRecord(parsed) ? parsed : null
+      } catch {
+        return null
+      }
+    }
+    return null
+  }
+}
+
+export function parseOrcaAgentLaunchJson(rawOutput: string): ParsedOrcaAgentLaunchJson | null {
+  const parsed = tryParseJsonObject(rawOutput)
+  if (!parsed) return null
+
+  if (parsed.ok === false) {
+    const errObj = isRecord(parsed.error) ? parsed.error : null
+    const code = nonEmptyString(errObj?.code) ?? nonEmptyString(parsed.code)
+    const message =
+      nonEmptyString(errObj?.message) ??
+      nonEmptyString(parsed.message) ??
+      'orca agent launch refused'
+    return { ok: false, code, message }
+  }
+
+  const container = isRecord(parsed.result) ? parsed.result : parsed
+  const launch = isRecord(container.launch) ? container.launch : container
+  const outcome = isRecord(launch.outcome)
+    ? launch.outcome
+    : isRecord(container.outcome)
+      ? container.outcome
+      : null
+  const receipt = isRecord(launch.receipt)
+    ? launch.receipt
+    : isRecord(container.receipt)
+      ? container.receipt
+      : null
+
+  const rawKind = nonEmptyString(outcome?.kind)?.toLowerCase() ?? null
+  const outcomeKind: 'structured' | 'terminal' | null =
+    rawKind === 'structured' || rawKind === 'chat'
+      ? 'structured'
+      : rawKind === 'terminal'
+        ? 'terminal'
+        : null
+
+  const handle = outcome?.handle
+  const handleObj = isRecord(handle) ? handle : null
+  const handleStr = nonEmptyString(handle)
+
+  const terminalId =
+    nonEmptyString(launch.terminalId) ??
+    nonEmptyString(outcome?.terminalId) ??
+    nonEmptyString(handleObj?.terminalId) ??
+    nonEmptyString(container.terminalId) ??
+    (outcomeKind === 'terminal' ? handleStr : null)
+
+  const sessionId =
+    nonEmptyString(launch.sessionId) ??
+    nonEmptyString(launch.orcaSessionId) ??
+    nonEmptyString(outcome?.sessionId) ??
+    nonEmptyString(outcome?.orcaSessionId) ??
+    nonEmptyString(handleObj?.sessionId) ??
+    nonEmptyString(handleObj?.orcaSessionId) ??
+    nonEmptyString(handleObj?.id) ??
+    nonEmptyString(container.sessionId) ??
+    nonEmptyString(container.orcaSessionId) ??
+    (outcomeKind === 'structured' ? handleStr : null)
+
+  const receiptDetail =
+    nonEmptyString(receipt?.detail) ??
+    nonEmptyString(receipt?.message) ??
+    nonEmptyString(outcome?.detail)
+
+  return {
+    ok: true,
+    outcomeKind,
+    terminalId,
+    sessionId,
+    receiptDetail
+  }
+}
+
+function isChatUnsupportedError(code: string | null, message: string): boolean {
+  const combined = `${code ?? ''} ${message}`.toLowerCase()
+  if (/(surface_unsupported|chat_unsupported|unsupported_surface)/.test(combined)) {
+    return true
+  }
+  return (
+    /(chat|surface|structured)/.test(combined) &&
+    /(not support|unsupported|cannot|refus|unavailable|not available|only|不支持|无法)/.test(combined)
+  )
+}
+
+function formatChatRefusalMessage(agent: string, code: string | null, message: string): string {
+  if (isChatUnsupportedError(code, message)) {
+    return `智能体 ${agent} 当前不支持聊天 (Chat) 模式，请切换为 CLI (终端) 模式后重试。（${message}）`
+  }
+  return `以聊天 (Chat) 模式启动 ${agent} 失败：${message}。可尝试切换为 CLI (终端) 模式`
+}
+
+function formatChatCliExecError(agent: string, error: unknown): string {
+  const cliErr = error as OrcaCliError
+  const parsedFromOut =
+    (typeof cliErr?.stdout === 'string' ? parseOrcaAgentLaunchJson(cliErr.stdout) : null) ??
+    (typeof cliErr?.stderr === 'string' ? parseOrcaAgentLaunchJson(cliErr.stderr) : null)
+
+  if (parsedFromOut && !parsedFromOut.ok) {
+    return formatChatRefusalMessage(agent, parsedFromOut.code, parsedFromOut.message)
+  }
+
+  const rawDetail =
+    nonEmptyString(cliErr?.stderr) ??
+    nonEmptyString(cliErr?.stdout) ??
+    normalizeErrorMessage(error)
+
+  if (cliErr?.code === 'ENOENT') {
+    return `未找到 orca CLI，无法以聊天 (Chat) 模式启动 ${agent}，请确认 orca 命令可用或切换为 CLI (终端) 模式`
+  }
+  if (cliErr?.killed || cliErr?.signal === 'SIGTERM' || /timed?\s*out/i.test(rawDetail)) {
+    return `以聊天 (Chat) 模式启动 ${agent} 超时，请重试或切换为 CLI (终端) 模式`
+  }
+  return formatChatRefusalMessage(agent, nonEmptyString(cliErr?.code), rawDetail)
+}
+
+export type LaunchAgentWithSurfaceParams = {
+  workspaceId: string
+  workspacePath?: string | null
+  agent: string
+  prompt?: string
+  surface?: AgentSurface
+  focus?: boolean
+}
+
+export type LaunchAgentWithSurfaceDeps = {
+  host: Pick<OrcaWorkerApi['host'], 'call' | 'has'>
+  log?: (message: string) => void
+  execOrcaCli?: OrcaCliExecFn
+}
+
+export type LaunchAgentWithSurfaceResult = {
+  surface: AgentSurface
+  terminalId: string | null
+  sessionId: string | null
+  fellBackToTerminal: boolean
+  message: string
+}
+
+export async function launchAgentWithSurface(
+  params: LaunchAgentWithSurfaceParams,
+  deps: LaunchAgentWithSurfaceDeps
+): Promise<LaunchAgentWithSurfaceResult> {
+  const workspaceId = params.workspaceId.trim()
+  const agent = params.agent.trim()
+  if (!workspaceId || !agent) {
+    throw workerError('invalid_params', 'workspaceId 和 agent 均不能为空')
+  }
+
+  const surface = normalizeSurfaceParam(params.surface)
+  const focus = params.focus ?? true
+  const log = deps.log ?? (() => undefined)
+
+  if (surface === 'terminal') {
+    const launchParams: { workspaceId: string; agent: string; prompt?: string } = {
+      workspaceId,
+      agent
+    }
+    const trimmedPrompt = params.prompt?.trim()
+    if (trimmedPrompt) {
+      launchParams.prompt = trimmedPrompt
+    }
+
+    const launched = await deps.host.call('agent.launch', launchParams)
+    const terminalId = nonEmptyString(launched?.terminalId)
+
+    if (focus) {
+      let focused = false
+      if (terminalId && deps.host.has('terminal.focus')) {
+        try {
+          const focusRes = await deps.host.call('terminal.focus', { terminalId })
+          focused = Boolean(focusRes?.focused)
+        } catch (error) {
+          log(`launchAgentWithSurface: terminal.focus failed: ${normalizeErrorMessage(error)}`)
+        }
+      }
+      if (!focused) {
+        try {
+          await deps.host.call('workspace.open', { workspaceId })
+        } catch (error) {
+          log(`launchAgentWithSurface: workspace.open fallback failed: ${normalizeErrorMessage(error)}`)
+        }
+      }
+    }
+
+    return {
+      surface: 'terminal',
+      terminalId,
+      sessionId: null,
+      fellBackToTerminal: false,
+      message: `已以 CLI (终端) 模式启动 ${agent}`
+    }
+  }
+
+  const safePrompt = capChatCliPrompt(params.prompt)
+  const args: string[] = [
+    'agent',
+    'launch',
+    '--agent',
+    agent,
+    '--worktree',
+    `id:${workspaceId}`,
+    '--surface',
+    'chat',
+    ...(safePrompt ? ['--prompt', safePrompt] : []),
+    ...(focus ? ['--focus'] : []),
+    '--json'
+  ]
+
+  const execCli = deps.execOrcaCli ?? activeOrcaCliExec
+  let rawOutput: string
+  try {
+    rawOutput = await execCli(args, AGENT_CHAT_LAUNCH_TIMEOUT_MS)
+  } catch (error) {
+    throw workerError('action_failed', formatChatCliExecError(agent, error))
+  }
+
+  const parsed = parseOrcaAgentLaunchJson(rawOutput)
+  if (!parsed) {
+    throw workerError(
+      'action_failed',
+      'orca agent launch 返回了无法解析的响应，请重试或切换为 CLI (终端) 模式'
+    )
+  }
+  if (!parsed.ok) {
+    throw workerError(
+      'action_failed',
+      formatChatRefusalMessage(agent, parsed.code, parsed.message)
+    )
+  }
+
+  const fellBackToTerminal =
+    parsed.outcomeKind === 'terminal' ||
+    (parsed.outcomeKind === null && parsed.terminalId !== null && parsed.sessionId === null)
+
+  if (fellBackToTerminal) {
+    if (focus) {
+      let focused = false
+      if (parsed.terminalId && deps.host.has('terminal.focus')) {
+        try {
+          const focusRes = await deps.host.call('terminal.focus', {
+            terminalId: parsed.terminalId
+          })
+          focused = Boolean(focusRes?.focused)
+        } catch (error) {
+          log(
+            `launchAgentWithSurface: fallback terminal.focus failed: ${normalizeErrorMessage(error)}`
+          )
+        }
+      }
+      if (!focused) {
+        try {
+          await deps.host.call('workspace.open', { workspaceId })
+        } catch (error) {
+          log(
+            `launchAgentWithSurface: fallback workspace.open failed: ${normalizeErrorMessage(error)}`
+          )
+        }
+      }
+    }
+
+    const detail = parsed.receiptDetail
+    return {
+      surface: 'terminal',
+      terminalId: parsed.terminalId,
+      sessionId: parsed.sessionId,
+      fellBackToTerminal: true,
+      message: detail
+        ? `当前环境暂不支持 ${agent} 聊天模式，已自动回退为 CLI (终端) 模式（${detail}）`
+        : `当前环境暂不支持 ${agent} 聊天模式，已自动回退为 CLI (终端) 模式`
+    }
+  }
+
+  if (focus) {
+    try {
+      await deps.host.call('workspace.open', { workspaceId })
+    } catch (error) {
+      log(`launchAgentWithSurface: chat workspace.open fallback failed: ${normalizeErrorMessage(error)}`)
+    }
+  }
+
+  return {
+    surface: 'chat',
+    terminalId: null,
+    sessionId: parsed.sessionId,
+    fellBackToTerminal: false,
+    message: `已以聊天 (Chat) 模式启动 ${agent}`
+  }
+}
 
 function workerError(code: HostErrorCode, message: string): Error & { code: HostErrorCode } {
   const err = new Error(message) as Error & { code: HostErrorCode }
@@ -967,15 +1329,28 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!input.workspaceId?.trim() || !input.agent?.trim()) {
         throw workerError('invalid_params', 'workspaceId 和 agent 均不能为空')
       }
-      const params: { workspaceId: string; agent: string; prompt?: string } = {
-        workspaceId: input.workspaceId,
-        agent: input.agent.trim()
+      const surface = normalizeSurfaceParam(input.surface)
+      const launched = await launchAgentWithSurface(
+        {
+          workspaceId: input.workspaceId.trim(),
+          workspacePath: null,
+          agent: input.agent.trim(),
+          prompt: input.prompt?.trim() || undefined,
+          surface,
+          focus: true
+        },
+        {
+          host: orca.host,
+          log: orca.log
+        }
+      )
+      return {
+        surface: launched.surface,
+        terminalId: launched.terminalId,
+        sessionId: launched.sessionId,
+        fellBackToTerminal: launched.fellBackToTerminal,
+        message: launched.message
       }
-      if (input.prompt && input.prompt.trim().length > 0) {
-        params.prompt = input.prompt.trim()
-      }
-      const res = await orca.host.call('agent.launch', params)
-      return { terminalId: res.terminalId }
     })
   )
 
@@ -1208,7 +1583,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       const summary = await collectFeatureContext(feature, targets, {
         includeGit,
-        includeConversations
+        includeConversations,
+        execOrcaCli: activeOrcaCliExec
       })
       const initialBuilt = buildCrossRepoPrompt(summary, {
         includeGit,
@@ -1237,6 +1613,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!featureId || !agent) {
         throw workerError('invalid_params', 'featureId 和 agent 均不能为空')
       }
+      const requestedSurface = normalizeSurfaceParam(input.surface)
 
       const current = await loadState(orca.storage)
       const feature = current.features.find((f) => f.id === featureId)
@@ -1268,36 +1645,54 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       const summary = await collectFeatureContext(feature, targets, {
         includeGit,
-        includeConversations
+        includeConversations,
+        execOrcaCli: activeOrcaCliExec
       })
+      const maxInlineChars =
+        requestedSurface === 'chat' ? MAX_CHAT_CLI_PROMPT_CHARS : undefined
       const initialBuilt = buildCrossRepoPrompt(summary, {
         userPrompt,
         includeGit,
-        includeConversations
+        includeConversations,
+        maxInlineChars
       })
       const contextFilePath = await writeCrossRepoContextFile(feature.id, initialBuilt.fullMarkdown)
       const finalBuilt = buildCrossRepoPrompt(summary, {
         userPrompt,
         contextFilePath,
         includeGit,
-        includeConversations
+        includeConversations,
+        maxInlineChars
       })
 
-      const launched = await orca.host.call('agent.launch', {
-        workspaceId: targetWorkspaceId,
-        agent,
-        prompt: finalBuilt.inlinePrompt
-      })
+      const launched = await launchAgentWithSurface(
+        {
+          workspaceId: targetWorkspaceId,
+          workspacePath: targetWs.path,
+          agent,
+          prompt: finalBuilt.inlinePrompt,
+          surface: requestedSurface,
+          focus: true
+        },
+        {
+          host: orca.host,
+          log: orca.log
+        }
+      )
+
+      const hostWorkspaceName = targetWs.branch
+        ? `${targetWs.projectName} · ${targetWs.branch}`
+        : targetWs.projectName
 
       const crossAgent: FeatureCrossAgent = {
         workspaceId: targetWorkspaceId,
-        terminalId: launched.terminalId ?? null,
+        terminalId: launched.terminalId,
         agent,
         launchedAt: Date.now(),
-        hostWorkspaceName: targetWs.branch
-          ? `${targetWs.projectName} · ${targetWs.branch}`
-          : targetWs.projectName,
-        contextFilePath
+        hostWorkspaceName,
+        contextFilePath,
+        surface: launched.surface,
+        sessionId: launched.sessionId
       }
 
       const { state: nextState, feature: updatedFeature } = setFeatureCrossAgent(
@@ -1307,33 +1702,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
       await saveState(orca.storage, nextState)
 
-      // Best-effort focus on the newly launched terminal, falling back to opening the host workspace.
-      let focused = false
-      if (crossAgent.terminalId && orca.host.has('terminal.focus')) {
-        try {
-          const focusRes = await orca.host.call('terminal.focus', {
-            terminalId: crossAgent.terminalId
-          })
-          focused = Boolean(focusRes?.focused)
-        } catch (error) {
-          orca.log(`feature.launchCrossAgent: terminal.focus failed: ${normalizeErrorMessage(error)}`)
-        }
-      }
-      if (!focused) {
-        try {
-          await orca.host.call('workspace.open', { workspaceId: targetWorkspaceId })
-        } catch (error) {
-          orca.log(
-            `feature.launchCrossAgent: workspace.open fallback failed: ${normalizeErrorMessage(error)}`
-          )
-        }
-      }
+      const surfaceLabel = launched.surface === 'chat' ? '聊天 (Chat)' : 'CLI (终端)'
+      const message = launched.fellBackToTerminal
+        ? `已在「${hostWorkspaceName}」启动跨仓 ${agent} 会话（${launched.message}）`
+        : `已在「${hostWorkspaceName}」以${surfaceLabel}模式启动跨仓 ${agent} 会话`
 
       const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
       return {
         feature: updatedFeature,
         crossAgent,
         contextFilePath,
+        fellBackToTerminal: launched.fellBackToTerminal,
+        message,
         snapshot
       }
     })
@@ -1355,7 +1735,17 @@ export default function activate(orca: OrcaWorkerApi): void {
         throw workerError('action_failed', '该需求尚未绑定跨仓智能体会话')
       }
 
-      if (crossAgent.terminalId && orca.host.has('terminal.focus')) {
+      if (crossAgent.surface === 'chat' || !crossAgent.terminalId) {
+        await orca.host.call('workspace.open', { workspaceId: crossAgent.workspaceId })
+        return {
+          ok: true,
+          focusedTerminal: false,
+          fellBackToWorkspace: false,
+          message: '已切换到跨仓聊天所在工作区'
+        }
+      }
+
+      if (orca.host.has('terminal.focus')) {
         try {
           const res = await orca.host.call('terminal.focus', {
             terminalId: crossAgent.terminalId

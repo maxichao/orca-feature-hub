@@ -1,6 +1,7 @@
 // Persistent state schema, feature CRUD helpers, and unified branch auto-grouping logic.
 import type { JsonValue, StorageApi } from 'orca/host'
 import type {
+  AgentSurface,
   AutoGroupBranchRef,
   AutoGroupCandidate,
   AutoGroupWorkspaceRef,
@@ -146,13 +147,19 @@ function normalizeCrossAgent(raw: unknown): FeatureCrossAgent | null {
     typeof raw.contextFilePath === 'string' && raw.contextFilePath.trim()
       ? raw.contextFilePath.trim()
       : null
+  const surface: AgentSurface =
+    raw.surface === 'chat' || raw.surface === 'terminal' ? raw.surface : 'terminal'
+  const sessionId =
+    typeof raw.sessionId === 'string' && raw.sessionId.trim() ? raw.sessionId.trim() : null
   return {
     workspaceId,
     terminalId,
     agent,
     launchedAt,
     hostWorkspaceName,
-    ...(contextFilePath !== null ? { contextFilePath } : { contextFilePath: null })
+    contextFilePath,
+    surface,
+    sessionId
   }
 }
 

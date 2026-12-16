@@ -211,7 +211,8 @@ export default defineCheck({
   crossAgentActiveAndDrawer: {
     persisted: {
       plugin: {
-        'hub.crossAgentDrawerFeatureId': 'feat-order-sync'
+        'hub.crossAgentDrawerFeatureId': 'feat-order-sync',
+        'form.surface': 'chat'
       }
     },
     storage: {
@@ -231,7 +232,9 @@ export default defineCheck({
             branchRefs: [],
             crossAgent: {
               workspaceId: 'ws-order-1',
-              terminalId: 'term-cross-1',
+              terminalId: null,
+              sessionId: 'sess-cross-1',
+              surface: 'chat',
               agent: 'antigravity',
               launchedAt: 1700001800000,
               hostWorkspaceName: 'order-service · feature/order-sync',
@@ -239,6 +242,27 @@ export default defineCheck({
             },
             createdAt: 1700000000000,
             updatedAt: 1700001800000
+          },
+          {
+            id: 'feat-intl-cli',
+            name: '国际支付优化',
+            status: 'testing',
+            notes: 'CLI 终端模式跨仓会话示例。',
+            mrLinks: [],
+            workspaceIds: ['ws-billing-intl'],
+            branchRefs: [],
+            crossAgent: {
+              workspaceId: 'ws-billing-intl',
+              terminalId: 'term-cross-2',
+              sessionId: null,
+              surface: 'terminal',
+              agent: 'claude',
+              launchedAt: 1700001900000,
+              hostWorkspaceName: 'billing-service · feature_alice_国际支付优化',
+              contextFilePath: '/tmp/orca-feature-hub/feat-intl-cli-context.md'
+            },
+            createdAt: 1700001000000,
+            updatedAt: 1700001900000
           }
         ]
       }
@@ -247,7 +271,7 @@ export default defineCheck({
       'project.list': { projects: baseProjects, truncated: false },
       'workspace.list': { workspaces: baseWorkspaces, truncated: false },
       'workspace.readContext': { workspaceId: 'ws-order-1', branch: 'feature/order-sync', displayName: 'order-service', terminals: [] },
-      'agents.list': { agents: [{ terminalId: 'term-cross-1', title: 'Antigravity', agent: 'antigravity', state: 'working', stateStartedAt: 1700001800000 }] },
+      'agents.list': { agents: [{ terminalId: 'term-cross-2', title: 'Claude Code', agent: 'claude', state: 'working', stateStartedAt: 1700001900000 }] },
       'statusBar.update': { ok: true }
     }
   },

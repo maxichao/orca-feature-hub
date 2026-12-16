@@ -101,6 +101,7 @@ const MAX_TITLE_CHARS = 100
 const MAX_PROMPT_CHARS = 240
 const MAX_ASSISTANT_CHARS = 420
 export const DEFAULT_MAX_INLINE_PROMPT_CHARS = 6500
+export const MAX_CHAT_CLI_PROMPT_CHARS = 4200
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -198,8 +199,20 @@ async function runBoundedPool<T>(
   await Promise.all(workers)
 }
 
+export function resolveOrcaCli(): string {
+  return process.env.ORCA_CLI_COMMAND?.trim() || 'orca'
+}
+
+export type OrcaCliError = Error & {
+  code?: string | number
+  killed?: boolean
+  signal?: string | null
+  stdout?: string
+  stderr?: string
+}
+
 export function defaultExecOrcaCli(args: readonly string[], timeoutMs: number): Promise<string> {
-  const command = process.env.ORCA_CLI_COMMAND?.trim() || 'orca'
+  const command = resolveOrcaCli()
   return new Promise((resolve, reject) => {
     execFile(
       command,
@@ -209,9 +222,12 @@ export function defaultExecOrcaCli(args: readonly string[], timeoutMs: number): 
         windowsHide: true,
         maxBuffer: 8 * 1024 * 1024
       },
-      (error, stdout) => {
+      (error, stdout, stderr) => {
         if (error) {
-          reject(error)
+          const cliError = error as OrcaCliError
+          cliError.stdout = String(stdout ?? '')
+          cliError.stderr = String(stderr ?? '')
+          reject(cliError)
           return
         }
         resolve(String(stdout ?? ''))

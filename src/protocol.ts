@@ -2,6 +2,8 @@
 
 export type FeatureStatus = 'in-progress' | 'testing' | 'merging' | 'archived'
 
+export type AgentSurface = 'chat' | 'terminal'
+
 export type MrLink = {
   id: string
   label: string
@@ -20,6 +22,8 @@ export interface FeatureCrossAgent {
   launchedAt: number
   hostWorkspaceName: string
   contextFilePath?: string | null
+  surface?: AgentSurface
+  sessionId?: string | null
 }
 
 export type FeatureGroup = {
@@ -187,6 +191,15 @@ export type LaunchAgentInput = {
   workspaceId: string
   agent: string
   prompt?: string
+  surface?: AgentSurface
+}
+
+export type LaunchAgentResult = {
+  surface: AgentSurface
+  terminalId: string | null
+  sessionId: string | null
+  fellBackToTerminal: boolean
+  message: string
 }
 
 export type CrossAgentTargetOption = {
@@ -212,6 +225,8 @@ export type LaunchCrossAgentResult = {
   feature: FeatureGroup
   crossAgent: FeatureCrossAgent
   contextFilePath: string | null
+  fellBackToTerminal: boolean
+  message: string
   snapshot: DashboardSnapshot
 }
 
@@ -309,7 +324,7 @@ declare module 'orca' {
     }
     'agent.launch': {
       input: LaunchAgentInput
-      output: { terminalId: string }
+      output: LaunchAgentResult
     }
     'feature.batchCreateWorktrees': {
       input: {
@@ -341,6 +356,7 @@ declare module 'orca' {
         featureId: string
         targetWorkspaceId?: string
         agent: string
+        surface?: AgentSurface
         userPrompt?: string
         includeGit?: boolean
         includeConversations?: boolean

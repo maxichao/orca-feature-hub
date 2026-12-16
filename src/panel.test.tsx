@@ -388,7 +388,14 @@ describe('panel UI', () => {
         },
         'agent.launch': (input) => {
           launchedAgents.push(input)
-          return { terminalId: 'term-1' }
+          const surface = input.surface === 'terminal' ? 'terminal' : 'chat'
+          return {
+            surface,
+            terminalId: surface === 'terminal' ? 'term-1' : null,
+            sessionId: surface === 'chat' ? 'sess-1' : null,
+            fellBackToTerminal: false,
+            message: surface === 'chat' ? `已以聊天 (Chat) 模式启动 ${input.agent}` : `已以 CLI (终端) 模式启动 ${input.agent}`
+          }
         },
         'focus.enter': ({ featureId }) => {
           snap = {
@@ -425,15 +432,24 @@ describe('panel UI', () => {
     await view.press(jumpButtons[0])
     assert.deepEqual(openedWorkspaces, ['ws-order'])
 
-    // Open Launch Agent drawer and launch
+    // Open Launch Agent drawer: defaults to 'chat', then test switching to 'terminal'
     const agentButtons = view.findAll({ type: 'Button', text: '智能体' })
     await view.press(agentButtons[0])
+    assert.equal(view.valueOf({ label: '启动方式' }), 'chat')
     await view.select({ label: '选择智能体' }, 'claude')
     await view.type({ label: '初始提示词（可选）' }, '修复支付回调', { replace: true })
     await view.press({ text: '立即拉起' })
+
+    // Re-open Launch Agent drawer, switch to CLI (terminal), and launch
+    await view.press(agentButtons[0])
+    await view.select({ label: '启动方式' }, 'terminal')
+    await view.press({ text: '立即拉起' })
+
     assert.deepEqual(launchedAgents, [
-      { workspaceId: 'ws-order', agent: 'claude', prompt: '修复支付回调' }
+      { workspaceId: 'ws-order', agent: 'claude', surface: 'chat', prompt: '修复支付回调' },
+      { workspaceId: 'ws-order', agent: 'claude', surface: 'terminal' }
     ])
+    assert.equal(view.persisted.plugin['form.surface'], 'terminal')
 
     // Live worker push updates panel
     const nextSnap = buildMockSnapshot({
@@ -572,9 +588,12 @@ describe('panel UI', () => {
         },
         'feature.launchCrossAgent': (input) => {
           launchInputs.push(input)
+          const surface = input.surface === 'terminal' ? 'terminal' : 'chat'
           const crossAgent = {
             workspaceId: input.targetWorkspaceId || 'ws-order',
-            terminalId: 'term-cross-1',
+            terminalId: surface === 'terminal' ? 'term-cross-1' : null,
+            sessionId: surface === 'chat' ? 'sess-cross-1' : null,
+            surface,
             agent: input.agent,
             launchedAt: 1700001800000,
             hostWorkspaceName: 'payment-service · feature/order-pay',
@@ -592,11 +611,25 @@ describe('panel UI', () => {
             feature: updatedFeature,
             crossAgent,
             contextFilePath: crossAgent.contextFilePath,
+            fellBackToTerminal: false,
+            message:
+              surface === 'chat'
+                ? '已在「payment-service · feature/order-pay」以聊天 (Chat) 模式启动跨仓会话'
+                : '已在「payment-service · feature/order-pay」以CLI (终端) 模式启动跨仓会话',
             snapshot: snap
           }
         },
         'feature.focusCrossAgent': (input) => {
           focusInputs.push(input)
+          const surface = snap.features[0].crossAgent?.surface
+          if (surface === 'chat') {
+            return {
+              ok: true,
+              focusedTerminal: false,
+              fellBackToWorkspace: false,
+              message: '已切换到跨仓聊天所在工作区'
+            }
+          }
           return {
             ok: true,
             focusedTerminal: true,
@@ -640,7 +673,10 @@ describe('panel UI', () => {
     assert.ok(view.find({ text: /跨仓需求上下文：订单支付改造/ }))
     await view.press({ text: '收起上下文' })
 
-    // Select agent, host workspace, enter prompt, and launch
+    // Verify surface RadioGroup defaults to 'chat'
+    assert.equal(view.valueOf({ label: '启动方式' }), 'chat')
+
+    // Select agent, host workspace, enter prompt, and launch in Chat mode
     await view.select({ label: '选择智能体' }, 'claude')
     await view.select({ label: '宿主工作区' }, 'ws-pay')
     await view.type({ label: '本次任务说明（可选）' }, '联合调试两仓回调接口', { replace: true })
@@ -651,18 +687,31 @@ describe('panel UI', () => {
         featureId: 'feat-1',
         targetWorkspaceId: 'ws-pay',
         agent: 'claude',
+        surface: 'chat',
         userPrompt: '联合调试两仓回调接口',
         includeGit: true,
         includeConversations: true
       }
     ])
 
-    // Bound crossAgent strip appears with one-click focus and unbind
+    // Bound crossAgent strip appears with agent badge, surface badge ('聊天'), one-click focus and unbind
     assert.ok(view.find({ text: '切回跨仓会话' }))
     assert.ok(view.find({ text: 'claude' }))
+    assert.ok(view.find({ type: 'Badge', text: '聊天' }))
 
     await view.press({ text: '切回跨仓会话' })
     assert.deepEqual(focusInputs, [{ featureId: 'feat-1' }])
+    assert.ok(view.find({ text: /已切换到跨仓聊天所在工作区/ }))
+
+    // Re-open drawer, switch surface to CLI (terminal), and launch to verify 'CLI' badge
+    await view.press({ text: '跨仓智能体' })
+    await view.select({ label: '启动方式' }, 'terminal')
+    await view.press({ text: '带上下文启动' })
+    assert.equal(launchInputs.length, 2)
+    assert.equal((launchInputs[1] as { surface?: string }).surface, 'terminal')
+    assert.ok(view.find({ type: 'Badge', text: 'CLI' }))
+
+    await view.press({ text: '切回跨仓会话' })
     assert.ok(view.find({ text: /已切回跨仓会话/ }))
 
     // Unbind cross-repo agent session

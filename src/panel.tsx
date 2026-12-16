@@ -12,6 +12,7 @@ import {
   IconButton,
   Input,
   plugin,
+  RadioGroup,
   read,
   RelativeTime,
   Row,
@@ -33,6 +34,7 @@ import {
 } from 'orca'
 import type {
   AgentState,
+  AgentSurface,
   AutoGroupCandidate,
   BatchCreateRepoResult,
   CrossAgentTargetOption,
@@ -82,6 +84,11 @@ const AGENT_OPTIONS: readonly { value: string; label: string }[] = [
   { value: 'cursor', label: 'Cursor' }
 ]
 
+const SURFACE_OPTIONS: readonly { value: AgentSurface; label: string }[] = [
+  { value: 'chat', label: '聊天 (Chat)' },
+  { value: 'terminal', label: 'CLI (终端)' }
+]
+
 const MAX_VISIBLE_PROJECTS = 15
 
 // --- Keyed Atoms (survive hot reload) ---
@@ -110,6 +117,7 @@ const formSelectedWorkspacesAtom = atom<string[]>('form.selectedWorkspaces', [])
 const formSelectedBranchRefsAtom = atom<string[]>('form.selectedBranchRefs', [])
 
 const formAgentAtom = atom<string>('form.agent', 'antigravity', { persist: 'plugin' })
+const formSurfaceAtom = atom<AgentSurface>('form.surface', 'chat', { persist: 'plugin' })
 const formPromptAtom = atom<string>('form.prompt', '')
 
 const formMrLabelAtom = atom<string>('form.mrLabel', '')
@@ -186,6 +194,16 @@ function agentStateMeta(state: AgentState): { label: string; tone: Tone } {
     case 'inactive':
       return { label: '空闲', tone: 'neutral' }
   }
+}
+
+function readSelectedSurface(): AgentSurface {
+  return read(formSurfaceAtom) === 'terminal' ? 'terminal' : 'chat'
+}
+
+function surfaceBadgeMeta(surface: AgentSurface | undefined): { label: string; tone: Tone } {
+  return surface === 'chat'
+    ? { label: '聊天', tone: 'accent' }
+    : { label: 'CLI', tone: 'neutral' }
 }
 
 function matchesSearch(
@@ -427,6 +445,7 @@ async function handleLaunchCrossAgentSubmit(
   fallbackTargetWorkspaceId: string
 ): Promise<void> {
   const agent = read(formAgentAtom) || 'antigravity'
+  const surface = readSelectedSurface()
   const targetWorkspaceId = read(crossTargetWorkspaceAtom).trim() || fallbackTargetWorkspaceId
   const userPrompt = read(crossUserPromptAtom).trim()
   const includeGit = read(crossIncludeGitAtom)
@@ -442,6 +461,7 @@ async function handleLaunchCrossAgentSubmit(
       featureId,
       targetWorkspaceId,
       agent,
+      surface,
       ...(userPrompt ? { userPrompt } : {}),
       includeGit,
       includeConversations
@@ -451,8 +471,10 @@ async function handleLaunchCrossAgentSubmit(
     set(snapshotAtom, res.snapshot)
     closeCrossAgentDrawer()
     set(feedbackAtom, {
-      tone: 'success',
-      title: `已在「${res.crossAgent.hostWorkspaceName}」启动跨仓 ${res.crossAgent.agent} 会话`
+      tone: res.fellBackToTerminal ? 'warning' : 'success',
+      title:
+        res.message ||
+        `已在「${res.crossAgent.hostWorkspaceName}」启动跨仓 ${res.crossAgent.agent} 会话`
     })
   }
 }
@@ -461,7 +483,7 @@ async function handleFocusCrossAgent(featureId: string): Promise<void> {
   const res = await runAction(() => plugin.request('feature.focusCrossAgent', { featureId }))
   if (res) {
     set(feedbackAtom, {
-      tone: res.focusedTerminal ? 'success' : 'warning',
+      tone: res.fellBackToWorkspace ? 'warning' : 'success',
       title: res.message
     })
   }
@@ -720,19 +742,21 @@ async function handleCreateWorktreeFromBranch(
 
 async function handleLaunchAgentSubmit(workspaceId: string, projectName: string): Promise<void> {
   const agent = read(formAgentAtom) || 'antigravity'
+  const surface = readSelectedSurface()
   const prompt = read(formPromptAtom).trim()
   const res = await runAction(() =>
     plugin.request('agent.launch', {
       workspaceId,
       agent,
+      surface,
       ...(prompt ? { prompt } : {})
     })
   )
   if (res) {
     closeActiveView()
     set(feedbackAtom, {
-      tone: 'success',
-      title: `已在 ${projectName} 拉起 ${agent}`
+      tone: res.fellBackToTerminal ? 'warning' : 'success',
+      title: res.message || `已在 ${projectName} 拉起 ${agent}`
     })
   }
 }
@@ -1367,9 +1391,17 @@ function renderActiveView(view: ActiveView, snapshot: DashboardSnapshot, busy: b
           disabled={busy}
           onChange={(v) => set(formAgentAtom, v)}
         />
+        <RadioGroup
+          label="启动方式"
+          orientation="horizontal"
+          value={readSelectedSurface()}
+          options={SURFACE_OPTIONS}
+          disabled={busy}
+          onChange={(v) => set(formSurfaceAtom, v === 'terminal' ? 'terminal' : 'chat')}
+        />
         <Textarea
           label="初始提示词（可选）"
-          placeholder="输入交给智能体的任务说明，留空则直接打开交互终端..."
+          placeholder="输入交给智能体的任务说明，留空则直接打开会话..."
           rows={3}
           value={read(formPromptAtom)}
           disabled={busy}
@@ -1763,6 +1795,15 @@ function renderCrossAgentDrawer(
         onChange={(v) => set(formAgentAtom, v)}
       />
 
+      <RadioGroup
+        label="启动方式"
+        orientation="horizontal"
+        value={readSelectedSurface()}
+        options={SURFACE_OPTIONS}
+        disabled={busy}
+        onChange={(v) => set(formSurfaceAtom, v === 'terminal' ? 'terminal' : 'chat')}
+      />
+
       {hostOptions.length > 0 ? (
         <Select
           label="宿主工作区"
@@ -1982,6 +2023,9 @@ function renderFeatureCard(
                 切回跨仓会话
               </Button>
               <Badge tone="accent">{feature.crossAgent.agent}</Badge>
+              <Badge tone={surfaceBadgeMeta(feature.crossAgent.surface).tone}>
+                {surfaceBadgeMeta(feature.crossAgent.surface).label}
+              </Badge>
               <RelativeTime at={feature.crossAgent.launchedAt} format="short" muted />
             </Row>
             <IconButton

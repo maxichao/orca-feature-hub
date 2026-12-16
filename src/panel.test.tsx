@@ -724,4 +724,176 @@ describe('panel UI', () => {
     assert.deepEqual(view.refusals, [])
     await view.unmount()
   })
+
+  test('renders card-scoped forms inline at the bottom of the target card while keeping global views at the top', async () => {
+    const parsePath = (raw: unknown): number[] => {
+      if (Array.isArray(raw)) {
+        return raw.map((n) => Number(n))
+      }
+      if (typeof raw === 'string') {
+        const nums = raw.match(/\d+/g)
+        return nums ? nums.map((n) => Number(n)) : []
+      }
+      return []
+    }
+
+    const isDescendantPath = (child: readonly number[], ancestor: readonly number[]): boolean => {
+      if (child.length <= ancestor.length) return false
+      for (let i = 0; i < ancestor.length; i += 1) {
+        if (child[i] !== ancestor[i]) return false
+      }
+      return true
+    }
+
+    const comparePaths = (a: readonly number[], b: readonly number[]): number => {
+      const len = Math.min(a.length, b.length)
+      for (let i = 0; i < len; i += 1) {
+        if (a[i] !== b[i]) return a[i] - b[i]
+      }
+      return a.length - b.length
+    }
+
+    const snap = buildMockSnapshot({
+      features: [
+        {
+          id: 'feat-1',
+          name: '订单支付改造',
+          status: 'in-progress',
+          notes: '第一张卡片',
+          mrLinks: [],
+          workspaceIds: ['ws-order'],
+          branchRefs: [],
+          createdAt: 1700000000000,
+          updatedAt: 1700000000000
+        },
+        {
+          id: 'feat-2',
+          name: '多次改签',
+          status: 'in-progress',
+          notes: '列表下方的目标卡片',
+          mrLinks: [],
+          workspaceIds: ['ws-pay'],
+          branchRefs: [],
+          createdAt: 1700000001000,
+          updatedAt: 1700000001000
+        }
+      ]
+    })
+
+    const host = mockHost({
+      requests: {
+        'hub.snapshot': () => snap
+      }
+    })
+
+    const view = await mount(panel, { host })
+
+    const assertInlineInsideSecondCard = (headingNeedle: string) => {
+      const tabsNode = view.find({ type: 'Tabs' })
+      const searchNode = view.find({ label: '搜索需求或仓库' })
+      const card1TitleNode = view.find({ text: '订单支付改造' })
+      const card2TitleNode = view.find({ text: '多次改签' })
+      const drawerTitleNode = view.find({ text: headingNeedle })
+      const attachButtons = view.findAll({ type: 'Button', text: '关联仓' })
+
+      assert.ok(tabsNode, 'expected Tabs node')
+      assert.ok(searchNode, 'expected Search input node')
+      assert.ok(card1TitleNode, 'expected first feature card title')
+      assert.ok(card2TitleNode, 'expected second feature card title')
+      assert.ok(drawerTitleNode, `expected inline drawer heading "${headingNeedle}"`)
+      assert.equal(attachButtons.length, 2)
+
+      const tabsPath = parsePath(tabsNode.path)
+      const searchPath = parsePath(searchNode.path)
+      const card1TitlePath = parsePath(card1TitleNode.path)
+      const card2TitlePath = parsePath(card2TitleNode.path)
+      const drawerPath = parsePath(drawerTitleNode.path)
+      const card2ActionButtonPath = parsePath(attachButtons[1].path)
+
+      // Feature cards live at Tabs -> Tab[active] -> Stack -> Box[i]
+      const cardDepth = tabsPath.length + 3
+      const card1Path = card1TitlePath.slice(0, cardDepth)
+      const card2Path = card2TitlePath.slice(0, cardDepth)
+      assert.notDeepEqual(card1Path, card2Path, 'expected distinct card paths for feat-1 and feat-2')
+
+      assert.ok(drawerPath.length > 0 && card2Path.length > 0, 'expected non-empty element paths')
+      // Must be inside Tabs (NOT rendered at top above search/Tabs)
+      assert.equal(
+        isDescendantPath(drawerPath, tabsPath),
+        true,
+        `expected "${headingNeedle}" to be inside Tabs`
+      )
+      assert.ok(
+        comparePaths(drawerPath, searchPath) > 0,
+        `expected "${headingNeedle}" to appear after search input`
+      )
+      // Must be inside 2nd card and NOT 1st card
+      assert.equal(
+        isDescendantPath(drawerPath, card1Path),
+        false,
+        `expected "${headingNeedle}" NOT to appear inside 1st card`
+      )
+      assert.equal(
+        isDescendantPath(drawerPath, card2Path),
+        true,
+        `expected "${headingNeedle}" to appear inside 2nd card (多次改签)`
+      )
+      // Must appear AFTER the 2nd card's action bar
+      assert.ok(
+        comparePaths(drawerPath, card2ActionButtonPath) > 0,
+        `expected "${headingNeedle}" to expand below the 2nd card action bar`
+      )
+    }
+
+    const assertInGlobalTopArea = (headingNeedle: string | RegExp) => {
+      const searchNode = view.find({ label: '搜索需求或仓库' })
+      const tabsNode = view.find({ type: 'Tabs' })
+      const headingNode = view.find({ text: headingNeedle })
+      assert.ok(searchNode && tabsNode && headingNode, `expected global view "${String(headingNeedle)}"`)
+      const searchPath = parsePath(searchNode.path)
+      const tabsPath = parsePath(tabsNode.path)
+      const headingPath = parsePath(headingNode.path)
+      assert.equal(isDescendantPath(headingPath, tabsPath), false)
+      assert.ok(comparePaths(headingPath, searchPath) < 0)
+    }
+
+    // 1. 「关联仓」 on 2nd card expands inline below 2nd card's action bar and toggles closed on 2nd press
+    const attachButtons = view.findAll({ type: 'Button', text: '关联仓' })
+    assert.equal(attachButtons.length, 2)
+    await view.press(attachButtons[1])
+    assertInlineInsideSecondCard('关联仓 / 分支 · 多次改签')
+    await view.press(view.findAll({ type: 'Button', text: '关联仓' })[1])
+    assert.equal(view.find({ text: /关联仓 \/ 分支 · 多次改签/ }), null)
+
+    // 2. 「批量建分支」 on 2nd card expands inline inside 2nd card
+    await view.press(view.findAll({ type: 'Button', text: '批量建分支' })[1])
+    assertInlineInsideSecondCard('批量建分支 · 多次改签')
+
+    // 3. 「MR」 on 2nd card expands inline inside 2nd card
+    await view.press(view.findAll({ type: 'Button', text: 'MR' })[1])
+    assertInlineInsideSecondCard('添加 MR 链接 · 多次改签')
+
+    // 4. 「编辑」 on 2nd card expands inline inside 2nd card
+    await view.press(view.findAll({ type: 'Button', text: '编辑' })[1])
+    assertInlineInsideSecondCard('编辑需求 · 多次改签')
+
+    // 5. Single-repo 「智能体」 inside 2nd card expands inline inside 2nd card
+    const agentButtons = view.findAll({ type: 'Button', text: '智能体' })
+    assert.equal(agentButtons.length, 2)
+    await view.press(agentButtons[1])
+    assertInlineInsideSecondCard('拉起智能体 · payment-service')
+
+    // 6. Global actions 「新建」 and 「自动归组」 stay in the top area above Search / Tabs
+    await view.press({ type: 'Button', text: '新建' })
+    assertInGlobalTopArea('新建需求')
+    assert.equal(view.find({ text: /拉起智能体 · payment-service/ }), null)
+
+    await view.press({ text: '自动归组 (1)' })
+    assertInGlobalTopArea(/按分支自动归组/)
+
+    assert.deepEqual(view.errors, [])
+    assert.deepEqual(view.warnings, [])
+    assert.deepEqual(view.refusals, [])
+    await view.unmount()
+  })
 })

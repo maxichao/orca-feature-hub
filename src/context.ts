@@ -5,11 +5,52 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, posix, win32 } from 'node:path'
 import { defaultExecGit, isLocalHost, type GitExecFn } from './git'
 import type { FeatureGroup, FeatureStatus } from './protocol'
 
-export type OrcaCliExecFn = (args: readonly string[], timeoutMs: number) => Promise<string>
+export type OrcaCliExecOptions = {
+  cwd?: string | null
+}
+
+export type OrcaCliExecFn = (
+  args: readonly string[],
+  timeoutMs: number,
+  options?: OrcaCliExecOptions
+) => Promise<string>
+
+export type ResolveOrcaCliOptions = {
+  env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+  cwd?: string
+  execPath?: string
+  existsSync?: (path: string) => boolean
+}
+
+export type OrcaCliInvocation = {
+  command: string
+  prefixArgs: string[]
+}
+
+export type OrcaCliExecFileOptions = {
+  cwd: string
+  env: NodeJS.ProcessEnv
+  timeout: number
+  windowsHide: boolean
+  maxBuffer: number
+}
+
+export type OrcaCliExecFileFn = (
+  file: string,
+  args: readonly string[],
+  options: OrcaCliExecFileOptions,
+  callback: (error: OrcaCliError | null, stdout: string, stderr: string) => void
+) => void
+
+export type CreateOrcaCliExecutorOptions = ResolveOrcaCliOptions & {
+  tmpdir?: () => string
+  execFileImpl?: OrcaCliExecFileFn
+}
 
 export type ContextRepoTarget = {
   key: string
@@ -199,8 +240,224 @@ async function runBoundedPool<T>(
   await Promise.all(workers)
 }
 
-export function resolveOrcaCli(): string {
-  return process.env.ORCA_CLI_COMMAND?.trim() || 'orca'
+function safeProcessCwd(): string {
+  try {
+    return process.cwd()
+  } catch {
+    return ''
+  }
+}
+
+function getEnvValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (typeof env[name] === 'string') return env[name]
+  const upper = name.toUpperCase()
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === upper && typeof value === 'string') {
+      return value
+    }
+  }
+  return undefined
+}
+
+function stripWrappingQuotes(value: string): string {
+  if (value.length >= 2) {
+    const first = value[0]
+    const last = value[value.length - 1]
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      return value.slice(1, -1)
+    }
+  }
+  return value
+}
+
+function tokenizeCommandString(raw: string): string[] {
+  const tokens: string[] = []
+  let current = ''
+  let quote: '"' | "'" | null = null
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]
+    if (quote) {
+      if (ch === quote) {
+        quote = null
+      } else {
+        current += ch
+      }
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current)
+        current = ''
+      }
+      continue
+    }
+    current += ch
+  }
+
+  if (current.length > 0) {
+    tokens.push(current)
+  }
+  return tokens
+}
+
+function parseOrcaCliCommandOverride(
+  raw: string,
+  fileExists: (path: string) => boolean
+): OrcaCliInvocation | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+
+  const unquoted = stripWrappingQuotes(trimmed)
+  if (unquoted && fileExists(unquoted)) {
+    return { command: unquoted, prefixArgs: [] }
+  }
+
+  const tokens = tokenizeCommandString(trimmed)
+  if (tokens.length === 0) return null
+  if (tokens.length === 1) {
+    return { command: tokens[0], prefixArgs: [] }
+  }
+
+  if (!/["']/.test(trimmed) && /\.(exe|cmd|bat)$/i.test(trimmed) && !fileExists(tokens[0])) {
+    return { command: trimmed, prefixArgs: [] }
+  }
+
+  return {
+    command: tokens[0],
+    prefixArgs: tokens.slice(1)
+  }
+}
+
+/** Clones process env and strips ELECTRON_RUN_AS_NODE so spawned Orca CLI processes never boot in Node mode. */
+export function buildCliEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') {
+      continue
+    }
+    env[key] = value
+  }
+  return env
+}
+
+/** Resolves the Orca CLI binary and any prefix args cleanly across Windows, macOS, and Linux. */
+export function resolveOrcaCliInvocation(options: ResolveOrcaCliOptions = {}): OrcaCliInvocation {
+  const env = options.env ?? process.env
+  const platform = options.platform ?? process.platform
+  const fileExists = options.existsSync ?? existsSync
+
+  const rawOverride = getEnvValue(env, 'ORCA_CLI_COMMAND')
+  if (rawOverride) {
+    const parsedOverride = parseOrcaCliCommandOverride(rawOverride, fileExists)
+    if (parsedOverride) {
+      return parsedOverride
+    }
+  }
+
+  if (platform === 'win32') {
+    const cwd = options.cwd ?? safeProcessCwd()
+    const execPath = options.execPath ?? process.execPath
+    const localAppData = getEnvValue(env, 'LOCALAPPDATA')?.trim()
+
+    const candidates: string[] = []
+    if (cwd) {
+      candidates.push(win32.join(cwd, 'resources', 'bin', 'orca.exe'))
+    }
+    if (execPath) {
+      candidates.push(win32.join(win32.dirname(execPath), 'resources', 'bin', 'orca.exe'))
+    }
+    if (localAppData) {
+      candidates.push(win32.join(localAppData, 'Programs', 'orca', 'resources', 'bin', 'orca.exe'))
+    }
+
+    for (const candidate of candidates) {
+      if (fileExists(candidate)) {
+        return { command: candidate, prefixArgs: [] }
+      }
+    }
+
+    const pathEnv = getEnvValue(env, 'PATH') ?? ''
+    let fallbackAppRootCli: string | null = null
+    for (const rawEntry of pathEnv.split(';')) {
+      const dir = stripWrappingQuotes(rawEntry.trim())
+      if (!dir) continue
+
+      const nestedCli = win32.join(dir, 'resources', 'bin', 'orca.exe')
+      if (fileExists(nestedCli)) {
+        // Never select Electron's Orca.exe sitting in the app root next to resources\bin\orca.exe.
+        fallbackAppRootCli ??= nestedCli
+        continue
+      }
+
+      const candidate = win32.join(dir, 'orca.exe')
+      if (fileExists(candidate)) {
+        return { command: candidate, prefixArgs: [] }
+      }
+    }
+
+    if (fallbackAppRootCli) {
+      return { command: fallbackAppRootCli, prefixArgs: [] }
+    }
+
+    return { command: 'orca', prefixArgs: [] }
+  }
+
+  if (platform === 'darwin') {
+    const macCandidates = [
+      '/Applications/Orca.app/Contents/Resources/bin/orca',
+      '/usr/local/bin/orca',
+      '/opt/homebrew/bin/orca'
+    ]
+    for (const candidate of macCandidates) {
+      if (fileExists(candidate)) {
+        return { command: candidate, prefixArgs: [] }
+      }
+    }
+    return { command: 'orca', prefixArgs: [] }
+  }
+
+  const execPath = options.execPath ?? process.execPath
+  if (execPath) {
+    const linuxCandidate = posix.join(posix.dirname(execPath), 'resources', 'bin', 'orca')
+    if (fileExists(linuxCandidate)) {
+      return { command: linuxCandidate, prefixArgs: [] }
+    }
+  }
+
+  return { command: 'orca', prefixArgs: [] }
+}
+
+/** Resolves the Orca CLI executable path safely across platforms. */
+export function resolveOrcaCli(options: ResolveOrcaCliOptions = {}): string {
+  return resolveOrcaCliInvocation(options).command
+}
+
+/** Picks a safe working directory for spawning Orca CLI so Windows never resolves bare `orca` to app-root `Orca.exe`. */
+export function resolveSafeCliCwd(
+  preferredCwd: string | null | undefined,
+  options: {
+    existsSync?: (path: string) => boolean
+    tmpdir?: () => string
+    platform?: NodeJS.Platform
+  } = {}
+): string {
+  const fileExists = options.existsSync ?? existsSync
+  const getTmpDir = options.tmpdir ?? tmpdir
+  const platform = options.platform ?? process.platform
+  const candidate = preferredCwd?.trim()
+
+  if (candidate && fileExists(candidate)) {
+    if (platform !== 'win32' || !fileExists(win32.join(candidate, 'resources', 'bin', 'orca.exe'))) {
+      return candidate
+    }
+  }
+
+  return getTmpDir()
 }
 
 export type OrcaCliError = Error & {
@@ -211,29 +468,58 @@ export type OrcaCliError = Error & {
   stderr?: string
 }
 
-export function defaultExecOrcaCli(args: readonly string[], timeoutMs: number): Promise<string> {
-  const command = resolveOrcaCli()
-  return new Promise((resolve, reject) => {
-    execFile(
-      command,
-      [...args],
-      {
-        timeout: timeoutMs,
-        windowsHide: true,
-        maxBuffer: 8 * 1024 * 1024
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          const cliError = error as OrcaCliError
-          cliError.stdout = String(stdout ?? '')
-          cliError.stderr = String(stderr ?? '')
-          reject(cliError)
-          return
+/** Creates an Orca CLI executor using cross-platform binary resolution, safe cwd, and cleaned env. */
+export function createOrcaCliExecutor(config: CreateOrcaCliExecutorOptions = {}): OrcaCliExecFn {
+  const runExecFile: OrcaCliExecFileFn =
+    config.execFileImpl ??
+    ((file, args, options, callback) => {
+      execFile(file, [...args], options, (error, stdout, stderr) => {
+        callback(error as OrcaCliError | null, String(stdout ?? ''), String(stderr ?? ''))
+      })
+    })
+
+  return (args: readonly string[], timeoutMs: number, execOptions?: OrcaCliExecOptions) => {
+    const invocation = resolveOrcaCliInvocation(config)
+    const env = buildCliEnv(config.env ?? process.env)
+    const cwd = resolveSafeCliCwd(execOptions?.cwd, {
+      existsSync: config.existsSync,
+      tmpdir: config.tmpdir,
+      platform: config.platform
+    })
+    const fullArgs = [...invocation.prefixArgs, ...args]
+
+    return new Promise((resolve, reject) => {
+      runExecFile(
+        invocation.command,
+        fullArgs,
+        {
+          cwd,
+          env,
+          timeout: timeoutMs,
+          windowsHide: true,
+          maxBuffer: 8 * 1024 * 1024
+        },
+        (error, stdout, stderr) => {
+          if (error) {
+            const cliError = error as OrcaCliError
+            cliError.stdout = String(stdout ?? '')
+            cliError.stderr = String(stderr ?? '')
+            reject(cliError)
+            return
+          }
+          resolve(String(stdout ?? ''))
         }
-        resolve(String(stdout ?? ''))
-      }
-    )
-  })
+      )
+    })
+  }
+}
+
+export function defaultExecOrcaCli(
+  args: readonly string[],
+  timeoutMs: number,
+  options?: OrcaCliExecOptions
+): Promise<string> {
+  return createOrcaCliExecutor()(args, timeoutMs, options)
 }
 
 async function detectBaseRef(

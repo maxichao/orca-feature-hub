@@ -1,6 +1,6 @@
 # 跨项目需求管家 (`feature-hub`)
 
-面向多仓库微服务开发场景的 Orca 右侧栏插件（当前版本 `v0.2.1`）：按 **需求（Feature）** 维度聚合跨仓 Git Worktree 与本地特性分支，提供自动归组、Git 与智能体实时状态监控、**跨仓智能体（支持聊天 Chat / CLI 终端双启动方式、跨仓上下文汇总与一键切回会话）**、一键跳转 / 安全切分支 / 建独立 Worktree、跨仓批量建分支，以及隐藏无关仓库的左侧栏专注模式。
+面向多仓库微服务开发场景的 Orca 右侧栏插件（当前版本 `v0.2.2`）：按 **需求（Feature）** 维度聚合跨仓 Git Worktree 与本地特性分支，提供自动归组、Git 与智能体实时状态监控、**跨仓智能体（支持聊天 Chat / CLI 终端双启动方式、跨仓上下文汇总与一键切回会话）**、一键跳转 / 安全切分支 / 建独立 Worktree、跨仓批量建分支，以及隐藏无关仓库的左侧栏专注模式。
 
 ## 核心能力
 
@@ -44,7 +44,7 @@ orca plugin install <owner>/orca-feature-hub
 指定某个版本标签或分支（可选）：
 
 ```sh
-orca plugin install <owner>/orca-feature-hub@v0.2.1
+orca plugin install <owner>/orca-feature-hub@v0.2.2
 ```
 
 ### 2. 从私有 GitHub 仓库安装

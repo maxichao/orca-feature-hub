@@ -275,6 +275,50 @@ export default defineCheck({
       'statusBar.update': { ok: true }
     }
   },
+  inlineCardAttachDrawer: {
+    persisted: {
+      plugin: {
+        'hub.activeView': { kind: 'attach-workspace', featureId: 'feat-rebook' }
+      }
+    },
+    storage: {
+      [STORAGE_KEY]: {
+        version: 1,
+        focus: null,
+        features: [
+          {
+            id: 'feat-order-sync',
+            name: '订单支付联调',
+            status: 'in-progress',
+            notes: '涉及订单中心与支付网关。',
+            mrLinks: [],
+            workspaceIds: ['ws-order-1'],
+            branchRefs: [],
+            createdAt: 1700000000000,
+            updatedAt: 1700000000000
+          },
+          {
+            id: 'feat-rebook',
+            name: '多次改签',
+            status: 'in-progress',
+            notes: '就地展开关联仓选择表单示例。',
+            mrLinks: [],
+            workspaceIds: ['ws-pay-1'],
+            branchRefs: [],
+            createdAt: 1700001000000,
+            updatedAt: 1700002000000
+          }
+        ]
+      }
+    },
+    results: {
+      'project.list': { projects: baseProjects, truncated: false },
+      'workspace.list': { workspaces: baseWorkspaces, truncated: false },
+      'workspace.readContext': { workspaceId: 'ws-pay-1', branch: 'feature/order-sync', displayName: 'payment-service', terminals: [] },
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true }
+    }
+  },
   fiftyReposScale: {
     storage: {
       [STORAGE_KEY]: {

@@ -48,15 +48,22 @@ import type {
   WorkspaceSnapshot
 } from './protocol'
 
-type ActiveView =
-  | { kind: 'none' }
-  | { kind: 'auto-group' }
-  | { kind: 'create-feature' }
+type CardInlineView =
   | { kind: 'edit-feature'; featureId: string }
   | { kind: 'batch-create'; featureId: string }
   | { kind: 'attach-workspace'; featureId: string }
-  | { kind: 'launch-agent'; workspaceId: string; projectName: string; branch: string }
+  | {
+      kind: 'launch-agent'
+      featureId: string
+      workspaceId: string
+      projectName: string
+      branch: string
+    }
   | { kind: 'add-mr'; featureId: string }
+
+type GlobalActiveView = { kind: 'none' } | { kind: 'auto-group' } | { kind: 'create-feature' }
+
+type ActiveView = GlobalActiveView | CardInlineView
 
 type FeedbackState = {
   tone: Tone
@@ -97,7 +104,7 @@ const loadingAtom = atom<boolean>('hub.loading', true)
 const busyAtom = atom<boolean>('hub.busy', false)
 const searchAtom = atom<string>('hub.search', '')
 const tabAtom = atom<'active' | 'archived'>('hub.tab', 'active', { persist: 'plugin' })
-const activeViewAtom = atom<ActiveView>('hub.activeView', { kind: 'none' })
+const activeViewAtom = atom<ActiveView>('hub.activeView', { kind: 'none' }, { persist: 'plugin' })
 const feedbackAtom = atom<FeedbackState>('hub.feedback', null)
 const confirmDeleteAtom = atom<string | null>('hub.confirmDelete', null)
 
@@ -313,6 +320,11 @@ function openCreateFeatureView(): void {
 }
 
 function openEditFeatureView(feature: FeatureGroup): void {
+  const current = read(activeViewAtom)
+  if (current.kind === 'edit-feature' && current.featureId === feature.id) {
+    closeActiveView()
+    return
+  }
   closeCrossAgentDrawer()
   resetForms()
   set(formNameAtom, feature.name)
@@ -323,6 +335,11 @@ function openEditFeatureView(feature: FeatureGroup): void {
 }
 
 function openBatchCreateView(featureId: string): void {
+  const current = read(activeViewAtom)
+  if (current.kind === 'batch-create' && current.featureId === featureId) {
+    closeActiveView()
+    return
+  }
   closeCrossAgentDrawer()
   resetForms()
   set(feedbackAtom, null)
@@ -330,18 +347,33 @@ function openBatchCreateView(featureId: string): void {
 }
 
 function openAttachWorkspaceView(featureId: string): void {
+  const current = read(activeViewAtom)
+  if (current.kind === 'attach-workspace' && current.featureId === featureId) {
+    closeActiveView()
+    return
+  }
   closeCrossAgentDrawer()
   resetForms()
   set(feedbackAtom, null)
   set(activeViewAtom, { kind: 'attach-workspace', featureId })
 }
 
-function openLaunchAgentView(ws: WorkspaceSnapshot): void {
+function openLaunchAgentView(featureId: string, ws: WorkspaceSnapshot): void {
+  const current = read(activeViewAtom)
+  if (
+    current.kind === 'launch-agent' &&
+    current.featureId === featureId &&
+    current.workspaceId === ws.id
+  ) {
+    closeActiveView()
+    return
+  }
   closeCrossAgentDrawer()
   set(formPromptAtom, '')
   set(feedbackAtom, null)
   set(activeViewAtom, {
     kind: 'launch-agent',
+    featureId,
     workspaceId: ws.id,
     projectName: ws.projectName,
     branch: ws.branch || ws.name
@@ -349,6 +381,11 @@ function openLaunchAgentView(ws: WorkspaceSnapshot): void {
 }
 
 function openAddMrView(featureId: string): void {
+  const current = read(activeViewAtom)
+  if (current.kind === 'add-mr' && current.featureId === featureId) {
+    closeActiveView()
+    return
+  }
   closeCrossAgentDrawer()
   set(formMrLabelAtom, '')
   set(formMrUrlAtom, '')
@@ -926,7 +963,7 @@ function renderProjectPicker(projects: readonly ProjectSnapshot[], busy: boolean
           没有匹配的 Git 仓库
         </Text>
       ) : (
-        <Box border radius="sm" padding="xs" gap="xs" maxHeight={200} scroll="y">
+        <Box border radius="sm" padding="xs" gap="xs" maxHeight={200} scroll="y" background="card">
           {visibleProjects.map((project) => (
             <Checkbox
               key={project.id}
@@ -952,7 +989,7 @@ function renderProjectPicker(projects: readonly ProjectSnapshot[], busy: boolean
   )
 }
 
-function renderActiveView(view: ActiveView, snapshot: DashboardSnapshot, busy: boolean) {
+function renderGlobalActiveView(view: ActiveView, snapshot: DashboardSnapshot, busy: boolean) {
   if (view.kind === 'none') return null
 
   if (view.kind === 'auto-group') {
@@ -1158,11 +1195,31 @@ function renderActiveView(view: ActiveView, snapshot: DashboardSnapshot, busy: b
     )
   }
 
+  return null
+}
+
+function renderCardInlineView(
+  feature: FeatureGroup,
+  view: ActiveView,
+  snapshot: DashboardSnapshot,
+  busy: boolean
+) {
+  if (
+    view.kind === 'none' ||
+    view.kind === 'auto-group' ||
+    view.kind === 'create-feature' ||
+    view.featureId !== feature.id
+  ) {
+    return null
+  }
+
   if (view.kind === 'edit-feature') {
     return (
-      <Box border="accent" radius="md" padding="sm" gap="sm" background="card">
+      <Box border="accent" radius="sm" padding="xs" gap="xs" background="muted">
         <Row justify="between" align="center" gap="xs" wrap>
-          <Heading level={3}>编辑需求</Heading>
+          <Text size="xs" weight="semibold">
+            编辑需求 · {feature.name}
+          </Text>
           <Button size="xs" variant="ghost" icon="close" onPress={closeActiveView}>
             取消
           </Button>
@@ -1206,11 +1263,12 @@ function renderActiveView(view: ActiveView, snapshot: DashboardSnapshot, busy: b
   }
 
   if (view.kind === 'batch-create') {
-    const feature = snapshot.features.find((f) => f.id === view.featureId)
     return (
-      <Box border="accent" radius="md" padding="sm" gap="sm" background="card">
+      <Box border="accent" radius="sm" padding="xs" gap="xs" background="muted">
         <Row justify="between" align="center" gap="xs" wrap>
-          <Heading level={3}>批量建分支 · {feature?.name ?? ''}</Heading>
+          <Text size="xs" weight="semibold">
+            批量建分支 · {feature.name}
+          </Text>
           <Button size="xs" variant="ghost" icon="close" onPress={closeActiveView}>
             取消
           </Button>
@@ -1249,10 +1307,9 @@ function renderActiveView(view: ActiveView, snapshot: DashboardSnapshot, busy: b
   }
 
   if (view.kind === 'attach-workspace') {
-    const feature = snapshot.features.find((f) => f.id === view.featureId)
-    const attachedWsSet = new Set(feature?.workspaceIds ?? [])
+    const attachedWsSet = new Set(feature.workspaceIds)
     const attachedBranchSet = new Set(
-      (feature?.branchRefs ?? []).map((ref) => branchKey(ref.projectId, ref.branch))
+      (feature.branchRefs ?? []).map((ref) => branchKey(ref.projectId, ref.branch))
     )
     const query = read(formAttachSearchAtom).trim().toLowerCase()
     const selectedWorkspaces = read(formSelectedWorkspacesAtom)
@@ -1287,9 +1344,11 @@ function renderActiveView(view: ActiveView, snapshot: DashboardSnapshot, busy: b
     const totalSelected = selectedWorkspaces.length + selectedBranches.length
 
     return (
-      <Box border="accent" radius="md" padding="sm" gap="sm" background="card">
+      <Box border="accent" radius="sm" padding="xs" gap="xs" background="muted">
         <Row justify="between" align="center" gap="xs" wrap>
-          <Heading level={3}>关联仓 / 分支 · {feature?.name ?? ''}</Heading>
+          <Text size="xs" weight="semibold">
+            关联仓 / 分支 · {feature.name}
+          </Text>
           <Button size="xs" variant="ghost" icon="close" onPress={closeActiveView}>
             取消
           </Button>
@@ -1314,7 +1373,7 @@ function renderActiveView(view: ActiveView, snapshot: DashboardSnapshot, busy: b
                 <Text size="xs" weight="medium">
                   已检出 Worktree（{wsCandidates.length}）
                 </Text>
-                <Box border radius="sm" padding="xs" gap="xs" maxHeight={150} scroll="y">
+                <Box border radius="sm" padding="xs" gap="xs" maxHeight={150} scroll="y" background="card">
                   {wsCandidates.map((ws) => (
                     <Checkbox
                       key={ws.id}
@@ -1332,7 +1391,7 @@ function renderActiveView(view: ActiveView, snapshot: DashboardSnapshot, busy: b
                 <Text size="xs" weight="medium">
                   未检出本地分支（{branchCandidates.length}）
                 </Text>
-                <Box border radius="sm" padding="xs" gap="xs" maxHeight={150} scroll="y">
+                <Box border radius="sm" padding="xs" gap="xs" maxHeight={150} scroll="y" background="card">
                   {branchCandidates.map((lb) => {
                     const key = branchKey(lb.projectId, lb.branch)
                     return (
@@ -1371,9 +1430,11 @@ function renderActiveView(view: ActiveView, snapshot: DashboardSnapshot, busy: b
 
   if (view.kind === 'launch-agent') {
     return (
-      <Box border="accent" radius="md" padding="sm" gap="sm" background="card">
+      <Box border="accent" radius="sm" padding="xs" gap="xs" background="muted">
         <Row justify="between" align="center" gap="xs" wrap>
-          <Heading level={3}>拉起智能体</Heading>
+          <Text size="xs" weight="semibold">
+            拉起智能体 · {view.projectName}
+          </Text>
           <Button size="xs" variant="ghost" icon="close" onPress={closeActiveView}>
             取消
           </Button>
@@ -1426,11 +1487,12 @@ function renderActiveView(view: ActiveView, snapshot: DashboardSnapshot, busy: b
   }
 
   if (view.kind === 'add-mr') {
-    const feature = snapshot.features.find((f) => f.id === view.featureId)
     return (
-      <Box border="accent" radius="md" padding="sm" gap="sm" background="card">
+      <Box border="accent" radius="sm" padding="xs" gap="xs" background="muted">
         <Row justify="between" align="center" gap="xs" wrap>
-          <Heading level={3}>添加 MR 链接 · {feature?.name ?? ''}</Heading>
+          <Text size="xs" weight="semibold">
+            添加 MR 链接 · {feature.name}
+          </Text>
           <Button size="xs" variant="ghost" icon="close" onPress={closeActiveView}>
             取消
           </Button>
@@ -1475,6 +1537,7 @@ function renderWorkspaceRow(
   rowKey: string,
   workspaceId: string,
   ws: WorkspaceSnapshot | undefined,
+  activeView: ActiveView,
   busy: boolean,
   options: { detachBranchRefOnly?: FeatureBranchRef; matchingBranchRef?: FeatureBranchRef } = {}
 ) {
@@ -1502,6 +1565,10 @@ function renderWorkspaceRow(
 
   const agentMeta = agentStateMeta(ws.agent.state)
   const git = ws.git
+  const isLaunchAgentOpen =
+    activeView.kind === 'launch-agent' &&
+    activeView.featureId === featureId &&
+    activeView.workspaceId === ws.id
 
   return (
     <Box
@@ -1574,10 +1641,11 @@ function renderWorkspaceRow(
           </Button>
           <Button
             size="xs"
-            variant="ghost"
+            variant={isLaunchAgentOpen ? 'outline' : 'ghost'}
+            tone={isLaunchAgentOpen ? 'accent' : undefined}
             icon="bot"
             disabled={busy}
-            onPress={() => openLaunchAgentView(ws)}
+            onPress={() => openLaunchAgentView(featureId, ws)}
           >
             智能体
           </Button>
@@ -1851,12 +1919,17 @@ function renderFeatureCard(
   projectById: ReadonlyMap<string, ProjectSnapshot>,
   localBranchByKey: ReadonlyMap<string, LocalBranchSnapshot>,
   worktreeByProjectBranch: ReadonlyMap<string, WorkspaceSnapshot>,
+  activeView: ActiveView,
   busy: boolean
 ) {
   const isFocused = snapshot.focus?.featureId === feature.id
   const meta = statusMeta(feature.status)
   const confirmingDelete = read(confirmDeleteAtom) === feature.id
   const isCrossDrawerOpen = read(crossAgentDrawerFeatureIdAtom) === feature.id
+  const isBatchOpen = activeView.kind === 'batch-create' && activeView.featureId === feature.id
+  const isAttachOpen = activeView.kind === 'attach-workspace' && activeView.featureId === feature.id
+  const isAddMrOpen = activeView.kind === 'add-mr' && activeView.featureId === feature.id
+  const isEditOpen = activeView.kind === 'edit-feature' && activeView.featureId === feature.id
 
   const branchRefs = feature.branchRefs ?? []
   const branchRefByKey = new Map<string, FeatureBranchRef>()
@@ -1980,7 +2053,7 @@ function renderFeatureCard(
                 ws?.projectId && ws.branch
                   ? branchRefByKey.get(branchKey(ws.projectId, ws.branch))
                   : undefined
-              return renderWorkspaceRow(feature.id, `ws:${wsId}`, wsId, ws, busy, {
+              return renderWorkspaceRow(feature.id, `ws:${wsId}`, wsId, ws, activeView, busy, {
                 matchingBranchRef: matchingRef
               })
             })}
@@ -1992,6 +2065,7 @@ function renderFeatureCard(
                   `ref-ws:${key}`,
                   matchedWs.id,
                   matchedWs,
+                  activeView,
                   busy,
                   { detachBranchRefOnly: ref }
                 )
@@ -2058,7 +2132,8 @@ function renderFeatureCard(
               </Button>
               <Button
                 size="xs"
-                variant="ghost"
+                variant={isBatchOpen ? 'outline' : 'ghost'}
+                tone={isBatchOpen ? 'accent' : undefined}
                 icon="branch"
                 disabled={busy}
                 onPress={() => openBatchCreateView(feature.id)}
@@ -2067,7 +2142,8 @@ function renderFeatureCard(
               </Button>
               <Button
                 size="xs"
-                variant="ghost"
+                variant={isAttachOpen ? 'outline' : 'ghost'}
+                tone={isAttachOpen ? 'accent' : undefined}
                 icon="add"
                 disabled={busy}
                 onPress={() => openAttachWorkspaceView(feature.id)}
@@ -2076,7 +2152,8 @@ function renderFeatureCard(
               </Button>
               <Button
                 size="xs"
-                variant="ghost"
+                variant={isAddMrOpen ? 'outline' : 'ghost'}
+                tone={isAddMrOpen ? 'accent' : undefined}
                 icon="link"
                 disabled={busy}
                 onPress={() => openAddMrView(feature.id)}
@@ -2087,7 +2164,8 @@ function renderFeatureCard(
           ) : null}
           <Button
             size="xs"
-            variant="ghost"
+            variant={isEditOpen ? 'outline' : 'ghost'}
+            tone={isEditOpen ? 'accent' : undefined}
             icon="edit"
             disabled={busy}
             onPress={() => openEditFeatureView(feature)}
@@ -2144,7 +2222,7 @@ function renderFeatureCard(
             worktreeByProjectBranch,
             busy
           )
-        : null}
+        : renderCardInlineView(feature, activeView, snapshot, busy)}
     </Box>
   )
 }
@@ -2156,6 +2234,7 @@ function renderFeatureList(
   localBranchByKey: ReadonlyMap<string, LocalBranchSnapshot>,
   worktreeByProjectBranch: ReadonlyMap<string, WorkspaceSnapshot>,
   tab: 'active' | 'archived',
+  activeView: ActiveView,
   busy: boolean
 ) {
   if (features.length === 0) {
@@ -2203,6 +2282,7 @@ function renderFeatureList(
           projectById,
           localBranchByKey,
           worktreeByProjectBranch,
+          activeView,
           busy
         )
       )}
@@ -2348,7 +2428,7 @@ export default function Panel() {
         </Callout>
       ) : null}
 
-      {snapshot ? renderActiveView(activeView, snapshot, busy) : null}
+      {snapshot ? renderGlobalActiveView(activeView, snapshot, busy) : null}
 
       <Input
         label="搜索需求或仓库"
@@ -2375,6 +2455,7 @@ export default function Panel() {
               localBranchByKey,
               worktreeByProjectBranch,
               'active',
+              activeView,
               busy
             )}
           </Tab>
@@ -2386,6 +2467,7 @@ export default function Panel() {
               localBranchByKey,
               worktreeByProjectBranch,
               'archived',
+              activeView,
               busy
             )}
           </Tab>

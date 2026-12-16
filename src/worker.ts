@@ -341,7 +341,9 @@ export async function launchAgentWithSurface(
   const execCli = deps.execOrcaCli ?? activeOrcaCliExec
   let rawOutput: string
   try {
-    rawOutput = await execCli(args, AGENT_CHAT_LAUNCH_TIMEOUT_MS)
+    rawOutput = await execCli(args, AGENT_CHAT_LAUNCH_TIMEOUT_MS, {
+      cwd: params.workspacePath ?? undefined
+    })
   } catch (error) {
     throw workerError('action_failed', formatChatCliExecError(agent, error))
   }
@@ -1668,7 +1670,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const launched = await launchAgentWithSurface(
         {
           workspaceId: targetWorkspaceId,
-          workspacePath: targetWs.path,
+          workspacePath: isLocalHost(targetWs.hostId) ? targetWs.path : null,
           agent,
           prompt: finalBuilt.inlinePrompt,
           surface: requestedSurface,

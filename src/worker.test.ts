@@ -6,14 +6,20 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, describe, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import {
+  buildCliEnv,
   buildCrossRepoPrompt,
   collectFeatureContext,
   collectOrcaConversations,
   collectRepoGitContext,
+  createOrcaCliExecutor,
   MAX_CHAT_CLI_PROMPT_CHARS,
   parseOrcaWorktreePsJson,
+  resolveOrcaCli,
+  resolveOrcaCliInvocation,
+  resolveSafeCliCwd,
   writeCrossRepoContextFile,
-  type ContextRepoTarget
+  type ContextRepoTarget,
+  type OrcaCliExecFileOptions
 } from './context'
 import {
   collectGitStatuses,
@@ -1912,5 +1918,362 @@ describe('worker integration', () => {
       setOrcaCliExecutor(null)
       rmSync(tempRoot, { recursive: true, force: true })
     }
+  })
+})
+
+describe('orca CLI resolution and child env', () => {
+  test('buildCliEnv clones env and strips ELECTRON_RUN_AS_NODE without mutating source', () => {
+    const sourceEnv: NodeJS.ProcessEnv = {
+      PATH: 'C:\\Windows\\System32',
+      ELECTRON_RUN_AS_NODE: '1',
+      electron_run_as_node: '1',
+      ORCA_TEST_FLAG: 'keep-me'
+    }
+
+    const cleaned = buildCliEnv(sourceEnv)
+    assert.equal('ELECTRON_RUN_AS_NODE' in cleaned, false)
+    assert.equal('electron_run_as_node' in cleaned, false)
+    assert.equal(cleaned.ELECTRON_RUN_AS_NODE, undefined)
+    assert.equal(cleaned.PATH, 'C:\\Windows\\System32')
+    assert.equal(cleaned.ORCA_TEST_FLAG, 'keep-me')
+    // Original object remains untouched
+    assert.equal(sourceEnv.ELECTRON_RUN_AS_NODE, '1')
+  })
+
+  test('resolveOrcaCli resolves Windows resources\\bin\\orca.exe across cwd, execPath, LOCALAPPDATA, PATH, and ORCA_CLI_COMMAND', () => {
+    const appRoot = 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca'
+    const expectedBin = `${appRoot}\\resources\\bin\\orca.exe`
+
+    // 1. Windows cwd is Electron app root containing Orca.exe + resources\bin\orca.exe
+    const existingInCwd = new Set([
+      `${appRoot}\\Orca.exe`,
+      `${appRoot}\\orca.exe`,
+      expectedBin
+    ])
+    assert.equal(
+      resolveOrcaCli({
+        platform: 'win32',
+        cwd: appRoot,
+        execPath: 'C:\\Other\\node.exe',
+        env: { PATH: appRoot },
+        existsSync: (p) => existingInCwd.has(p)
+      }),
+      expectedBin
+    )
+
+    // 2. Falls back to execPath dirname resources\bin\orca.exe when cwd does not have it
+    const execAppRoot = 'D:\\Apps\\Orca'
+    const execBin = `${execAppRoot}\\resources\\bin\\orca.exe`
+    assert.equal(
+      resolveOrcaCli({
+        platform: 'win32',
+        cwd: 'D:\\worktree\\repo',
+        execPath: `${execAppRoot}\\Orca.exe`,
+        env: { PATH: '' },
+        existsSync: (p) => p === execBin
+      }),
+      execBin
+    )
+
+    // 3. Falls back to LOCALAPPDATA\Programs\orca\resources\bin\orca.exe
+    assert.equal(
+      resolveOrcaCli({
+        platform: 'win32',
+        cwd: 'D:\\worktree\\repo',
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        env: { LOCALAPPDATA: 'C:\\Users\\demo\\AppData\\Local', PATH: '' },
+        existsSync: (p) => p === expectedBin
+      }),
+      expectedBin
+    )
+
+    // 4. Scans PATH and skips any app root whose Orca.exe sits next to resources\bin\orca.exe
+    const pathAppRoot = 'E:\\Portable\\Orca'
+    const pathAppRootNestedBin = `${pathAppRoot}\\resources\\bin\\orca.exe`
+    const standaloneBin = 'E:\\Tools\\bin\\orca.exe'
+    const pathFiles = new Set([
+      `${pathAppRoot}\\orca.exe`,
+      pathAppRootNestedBin,
+      standaloneBin
+    ])
+    assert.equal(
+      resolveOrcaCli({
+        platform: 'win32',
+        cwd: 'D:\\worktree\\repo',
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        env: { PATH: `${pathAppRoot};E:\\Tools\\bin` },
+        existsSync: (p) => pathFiles.has(p)
+      }),
+      standaloneBin
+    )
+
+    // 4b. When PATH only has the app root (no standalone bin), still picks nested resources\bin\orca.exe (never app-root Orca.exe)
+    assert.equal(
+      resolveOrcaCli({
+        platform: 'win32',
+        cwd: 'D:\\worktree\\repo',
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        env: { PATH: `${pathAppRoot};C:\\Windows\\System32` },
+        existsSync: (p) => p === `${pathAppRoot}\\orca.exe` || p === pathAppRootNestedBin
+      }),
+      pathAppRootNestedBin
+    )
+
+    // 5. ORCA_CLI_COMMAND takes priority (both path with spaces on disk and multi-token command)
+    const spacedBin = 'C:\\Program Files\\Orca CLI\\orca.exe'
+    assert.deepEqual(
+      resolveOrcaCliInvocation({
+        platform: 'win32',
+        cwd: appRoot,
+        env: { ORCA_CLI_COMMAND: spacedBin },
+        existsSync: (p) => p === spacedBin || p === expectedBin
+      }),
+      { command: spacedBin, prefixArgs: [] }
+    )
+    assert.deepEqual(
+      resolveOrcaCliInvocation({
+        platform: 'win32',
+        cwd: appRoot,
+        env: { ORCA_CLI_COMMAND: 'node "C:\\tools\\fake orca.js" --mode test' },
+        existsSync: () => false
+      }),
+      { command: 'node', prefixArgs: ['C:\\tools\\fake orca.js', '--mode', 'test'] }
+    )
+
+    // 6. Falls back to bare 'orca' if nothing exists
+    assert.equal(
+      resolveOrcaCli({
+        platform: 'win32',
+        cwd: 'D:\\worktree\\repo',
+        execPath: 'C:\\Program Files\\nodejs\\node.exe',
+        env: { PATH: 'C:\\Windows\\System32' },
+        existsSync: () => false
+      }),
+      'orca'
+    )
+  })
+
+  test('resolveOrcaCli resolves macOS and Linux candidate paths cleanly', () => {
+    // macOS precedence: ORCA_CLI_COMMAND > /Applications/... > /usr/local/bin/orca > /opt/homebrew/bin/orca > 'orca'
+    assert.equal(
+      resolveOrcaCli({
+        platform: 'darwin',
+        env: {},
+        existsSync: (p) => p === '/Applications/Orca.app/Contents/Resources/bin/orca'
+      }),
+      '/Applications/Orca.app/Contents/Resources/bin/orca'
+    )
+    assert.equal(
+      resolveOrcaCli({
+        platform: 'darwin',
+        env: {},
+        existsSync: (p) => p === '/usr/local/bin/orca' || p === '/opt/homebrew/bin/orca'
+      }),
+      '/usr/local/bin/orca'
+    )
+    assert.equal(
+      resolveOrcaCli({
+        platform: 'darwin',
+        env: {},
+        existsSync: (p) => p === '/opt/homebrew/bin/orca'
+      }),
+      '/opt/homebrew/bin/orca'
+    )
+    assert.equal(
+      resolveOrcaCli({
+        platform: 'darwin',
+        env: {},
+        existsSync: () => false
+      }),
+      'orca'
+    )
+
+    // Linux precedence: ORCA_CLI_COMMAND > dirname(execPath)/resources/bin/orca > 'orca'
+    assert.equal(
+      resolveOrcaCli({
+        platform: 'linux',
+        execPath: '/opt/orca/orca-desktop',
+        env: {},
+        existsSync: (p) => p === '/opt/orca/resources/bin/orca'
+      }),
+      '/opt/orca/resources/bin/orca'
+    )
+    assert.equal(
+      resolveOrcaCli({
+        platform: 'linux',
+        execPath: '/usr/bin/node',
+        env: { ORCA_CLI_COMMAND: '/custom/bin/orca' },
+        existsSync: () => false
+      }),
+      '/custom/bin/orca'
+    )
+    assert.equal(
+      resolveOrcaCli({
+        platform: 'linux',
+        execPath: '/usr/bin/node',
+        env: {},
+        existsSync: () => false
+      }),
+      'orca'
+    )
+  })
+
+  test('worktree ps and agent launch --surface chat both pass resolved CLI path, safe cwd, and cleaned env without ELECTRON_RUN_AS_NODE', async () => {
+    const appRoot = 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca'
+    const expectedBin = `${appRoot}\\resources\\bin\\orca.exe`
+    const fakeTmpDir = 'C:\\Users\\demo\\AppData\\Local\\Temp'
+    const localRepoDir = 'D:\\worktree\\order-service'
+
+    const existingPaths = new Set([
+      `${appRoot}\\Orca.exe`,
+      expectedBin,
+      localRepoDir
+    ])
+
+    const spawned: {
+      file: string
+      args: string[]
+      options: OrcaCliExecFileOptions
+    }[] = []
+
+    const execOrcaCli = createOrcaCliExecutor({
+      platform: 'win32',
+      cwd: appRoot,
+      execPath: `${appRoot}\\Orca.exe`,
+      env: {
+        ELECTRON_RUN_AS_NODE: '1',
+        LOCALAPPDATA: 'C:\\Users\\demo\\AppData\\Local',
+        PATH: `${appRoot};C:\\Windows\\System32`,
+        CUSTOM_TOKEN: 'ok'
+      },
+      existsSync: (p) => existingPaths.has(p),
+      tmpdir: () => fakeTmpDir,
+      execFileImpl: (file, args, options, callback) => {
+        spawned.push({ file, args: [...args], options })
+        if (args[0] === 'worktree' && args[1] === 'ps') {
+          callback(
+            null,
+            JSON.stringify({
+              ok: true,
+              result: {
+                worktrees: [
+                  {
+                    worktreeId: 'ws-win-1',
+                    path: localRepoDir,
+                    branch: 'feature/win-fix',
+                    agents: [
+                      {
+                        agentType: 'antigravity',
+                        conversationName: 'Windows CLI 修复',
+                        prompt: '排查模块未找到错误',
+                        lastAssistantMessage: '已定位到 Orca.exe 与 ELECTRON_RUN_AS_NODE',
+                        updatedAt: 1700001000000
+                      }
+                    ]
+                  }
+                ]
+              }
+            }),
+            ''
+          )
+          return
+        }
+        callback(
+          null,
+          JSON.stringify({
+            ok: true,
+            result: {
+              launch: {
+                outcome: { kind: 'structured', handle: 'chat-win-1' },
+                orcaSessionId: 'orca_session_id:win-1'
+              }
+            }
+          }),
+          ''
+        )
+      }
+    })
+
+    // 1. worktree ps conversation collection
+    const targets: ContextRepoTarget[] = [
+      {
+        key: 'ws:ws-win-1',
+        projectId: 'p-order',
+        projectName: 'order-service',
+        workspaceId: 'ws-win-1',
+        path: localRepoDir,
+        branch: 'feature/win-fix',
+        checkedOut: true,
+        hostId: 'local'
+      }
+    ]
+    const convMap = await collectOrcaConversations(targets, { execOrcaCli })
+    assert.equal(convMap.get('ws:ws-win-1')?.length, 1)
+
+    // 2. agent launch --surface chat with no workspacePath (falls back to safe tmpdir, NOT Electron appRoot)
+    const fakeHost = {
+      has: () => true,
+      call: (async () => ({ opened: true })) as Parameters<typeof launchAgentWithSurface>[1]['host']['call']
+    }
+    const chatResNoCwd = await launchAgentWithSurface(
+      {
+        workspaceId: 'ws-win-1',
+        workspacePath: null,
+        agent: 'antigravity',
+        surface: 'chat',
+        focus: true
+      },
+      { host: fakeHost, execOrcaCli }
+    )
+    assert.equal(chatResNoCwd.surface, 'chat')
+    assert.equal(chatResNoCwd.sessionId, 'orca_session_id:win-1')
+
+    // 3. agent launch --surface chat with local existing workspacePath uses that workspacePath as cwd
+    await launchAgentWithSurface(
+      {
+        workspaceId: 'ws-win-1',
+        workspacePath: localRepoDir,
+        agent: 'antigravity',
+        surface: 'chat',
+        focus: false
+      },
+      { host: fakeHost, execOrcaCli }
+    )
+
+    // 4. resolveSafeCliCwd refuses Electron appRoot even if passed explicitly
+    assert.equal(
+      resolveSafeCliCwd(appRoot, {
+        platform: 'win32',
+        existsSync: (p) => existingPaths.has(p),
+        tmpdir: () => fakeTmpDir
+      }),
+      fakeTmpDir
+    )
+
+    assert.equal(spawned.length, 3)
+
+    // Verify worktree ps call
+    assert.equal(spawned[0].file, expectedBin)
+    assert.equal(spawned[0].args[0], 'worktree')
+    assert.equal(spawned[0].args[1], 'ps')
+    assert.equal(spawned[0].options.cwd, fakeTmpDir)
+    assert.notEqual(spawned[0].options.cwd, appRoot)
+    assert.equal('ELECTRON_RUN_AS_NODE' in spawned[0].options.env, false)
+    assert.equal(spawned[0].options.env.CUSTOM_TOKEN, 'ok')
+
+    // Verify agent launch --surface chat (without workspacePath)
+    assert.equal(spawned[1].file, expectedBin)
+    assert.equal(spawned[1].args[0], 'agent')
+    assert.equal(spawned[1].args[1], 'launch')
+    assert.equal(spawned[1].args[spawned[1].args.indexOf('--surface') + 1], 'chat')
+    assert.equal(spawned[1].options.cwd, fakeTmpDir)
+    assert.notEqual(spawned[1].options.cwd, appRoot)
+    assert.equal('ELECTRON_RUN_AS_NODE' in spawned[1].options.env, false)
+    assert.equal(spawned[1].options.env.CUSTOM_TOKEN, 'ok')
+
+    // Verify agent launch --surface chat (with existing local workspacePath)
+    assert.equal(spawned[2].file, expectedBin)
+    assert.equal(spawned[2].options.cwd, localRepoDir)
+    assert.equal('ELECTRON_RUN_AS_NODE' in spawned[2].options.env, false)
   })
 })

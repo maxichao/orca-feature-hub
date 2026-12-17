@@ -84,6 +84,57 @@ function normalizeSurfaceParam(surface: unknown): AgentSurface {
   throw workerError('invalid_params', 'surface 仅支持 chat 或 terminal')
 }
 
+export function buildWorktreeCliSelectors(
+  workspaceId: string,
+  workspacePath?: string | null
+): string[] {
+  const trimmedId = workspaceId.trim()
+  const trimmedPath = workspacePath?.trim() ?? ''
+  const pathSelector = trimmedPath ? `path:${trimmedPath}` : null
+
+  let idSelector: string | null = null
+  let isStructuredId = false
+
+  if (trimmedId) {
+    if (
+      trimmedId.startsWith('identity:') ||
+      trimmedId.startsWith('id:') ||
+      trimmedId.startsWith('folder:') ||
+      trimmedId.startsWith('path:')
+    ) {
+      idSelector = trimmedId
+      isStructuredId = true
+    } else if (trimmedId.startsWith('wt2:')) {
+      idSelector = `identity:${trimmedId}`
+      isStructuredId = true
+    } else if (trimmedId.startsWith('worktree:')) {
+      const stripped = trimmedId.slice('worktree:'.length).trim()
+      if (stripped) {
+        idSelector = `id:${stripped}`
+        isStructuredId = true
+      } else {
+        idSelector = `id:${trimmedId}`
+      }
+    } else if (trimmedId.includes('::')) {
+      idSelector = `id:${trimmedId}`
+      isStructuredId = true
+    } else {
+      idSelector = `id:${trimmedId}`
+      isStructuredId = false
+    }
+  }
+
+  const ordered = isStructuredId ? [idSelector, pathSelector] : [pathSelector, idSelector]
+  const selectors: string[] = []
+  const seen = new Set<string>()
+  for (const candidate of ordered) {
+    if (!candidate || seen.has(candidate)) continue
+    seen.add(candidate)
+    selectors.push(candidate)
+  }
+  return selectors
+}
+
 export function capChatCliPrompt(
   prompt: string | undefined,
   maxChars = MAX_CHAT_CLI_PROMPT_CHARS
@@ -137,10 +188,17 @@ export function parseOrcaAgentLaunchJson(rawOutput: string): ParsedOrcaAgentLaun
 
   if (parsed.ok === false) {
     const errObj = isRecord(parsed.error) ? parsed.error : null
-    const code = nonEmptyString(errObj?.code) ?? nonEmptyString(parsed.code)
+    const errStr = nonEmptyString(parsed.error)
+    const code =
+      nonEmptyString(errObj?.code) ??
+      nonEmptyString(parsed.code) ??
+      (errStr && /^[a-z0-9_.-]+$/i.test(errStr) ? errStr : null)
     const message =
       nonEmptyString(errObj?.message) ??
+      nonEmptyString(errObj?.detail) ??
       nonEmptyString(parsed.message) ??
+      errStr ??
+      code ??
       'orca agent launch refused'
     return { ok: false, code, message }
   }
@@ -214,21 +272,38 @@ function isChatUnsupportedError(code: string | null, message: string): boolean {
   )
 }
 
+function isSelectorNotFoundError(code: string | null, message?: string | null): boolean {
+  if (code?.trim().toLowerCase() === 'selector_not_found') {
+    return true
+  }
+  return typeof message === 'string' && /\bselector_not_found\b/i.test(message)
+}
+
 function formatChatRefusalMessage(agent: string, code: string | null, message: string): string {
   if (isChatUnsupportedError(code, message)) {
     return `智能体 ${agent} 当前不支持聊天 (Chat) 模式，请切换为 CLI (终端) 模式后重试。（${message}）`
   }
-  return `以聊天 (Chat) 模式启动 ${agent} 失败：${message}。可尝试切换为 CLI (终端) 模式`
+  const detail =
+    code && !message.toLowerCase().includes(code.toLowerCase()) ? `${message} (${code})` : message
+  return `以聊天 (Chat) 模式启动 ${agent} 失败：${detail}。可尝试切换为 CLI (终端) 模式`
 }
 
-function formatChatCliExecError(agent: string, error: unknown): string {
+function extractChatCliErrorInfo(error: unknown): {
+  code: string | null
+  message: string
+  fromJson: boolean
+} {
   const cliErr = error as OrcaCliError
   const parsedFromOut =
     (typeof cliErr?.stdout === 'string' ? parseOrcaAgentLaunchJson(cliErr.stdout) : null) ??
     (typeof cliErr?.stderr === 'string' ? parseOrcaAgentLaunchJson(cliErr.stderr) : null)
 
   if (parsedFromOut && !parsedFromOut.ok) {
-    return formatChatRefusalMessage(agent, parsedFromOut.code, parsedFromOut.message)
+    return {
+      code: parsedFromOut.code,
+      message: parsedFromOut.message,
+      fromJson: true
+    }
   }
 
   const rawDetail =
@@ -236,13 +311,28 @@ function formatChatCliExecError(agent: string, error: unknown): string {
     nonEmptyString(cliErr?.stdout) ??
     normalizeErrorMessage(error)
 
+  return {
+    code: nonEmptyString(cliErr?.code),
+    message: rawDetail,
+    fromJson: false
+  }
+}
+
+function formatChatCliExecError(agent: string, error: unknown): string {
+  const cliErr = error as OrcaCliError
+  const info = extractChatCliErrorInfo(error)
+
+  if (info.fromJson) {
+    return formatChatRefusalMessage(agent, info.code, info.message)
+  }
+
   if (cliErr?.code === 'ENOENT') {
     return `未找到 orca CLI，无法以聊天 (Chat) 模式启动 ${agent}，请确认 orca 命令可用或切换为 CLI (终端) 模式`
   }
-  if (cliErr?.killed || cliErr?.signal === 'SIGTERM' || /timed?\s*out/i.test(rawDetail)) {
+  if (cliErr?.killed || cliErr?.signal === 'SIGTERM' || /timed?\s*out/i.test(info.message)) {
     return `以聊天 (Chat) 模式启动 ${agent} 超时，请重试或切换为 CLI (终端) 模式`
   }
-  return formatChatRefusalMessage(agent, nonEmptyString(cliErr?.code), rawDetail)
+  return formatChatRefusalMessage(agent, info.code, info.message)
 }
 
 export type LaunchAgentWithSurfaceParams = {
@@ -324,41 +414,71 @@ export async function launchAgentWithSurface(
   }
 
   const safePrompt = capChatCliPrompt(params.prompt)
-  const args: string[] = [
-    'agent',
-    'launch',
-    '--agent',
-    agent,
-    '--worktree',
-    `id:${workspaceId}`,
-    '--surface',
-    'chat',
-    ...(safePrompt ? ['--prompt', safePrompt] : []),
-    ...(focus ? ['--focus'] : []),
-    '--json'
-  ]
-
+  const selectors = buildWorktreeCliSelectors(workspaceId, params.workspacePath)
   const execCli = deps.execOrcaCli ?? activeOrcaCliExec
-  let rawOutput: string
-  try {
-    rawOutput = await execCli(args, AGENT_CHAT_LAUNCH_TIMEOUT_MS, {
-      cwd: params.workspacePath ?? undefined
-    })
-  } catch (error) {
-    throw workerError('action_failed', formatChatCliExecError(agent, error))
+  let parsed: Extract<ParsedOrcaAgentLaunchJson, { ok: true }> | null = null
+
+  for (let i = 0; i < selectors.length; i += 1) {
+    const selector = selectors[i]
+    const hasNextSelector = i < selectors.length - 1
+    const args: string[] = [
+      'agent',
+      'launch',
+      '--agent',
+      agent,
+      '--worktree',
+      selector,
+      '--surface',
+      'chat',
+      ...(safePrompt ? ['--prompt', safePrompt] : []),
+      ...(focus ? ['--focus'] : []),
+      '--json'
+    ]
+
+    let rawOutput: string
+    try {
+      rawOutput = await execCli(args, AGENT_CHAT_LAUNCH_TIMEOUT_MS, {
+        cwd: params.workspacePath ?? undefined
+      })
+    } catch (error) {
+      const errInfo = extractChatCliErrorInfo(error)
+      if (hasNextSelector && isSelectorNotFoundError(errInfo.code, errInfo.message)) {
+        log(
+          `launchAgentWithSurface: selector "${selector}" returned selector_not_found, retrying with "${selectors[i + 1]}"`
+        )
+        continue
+      }
+      throw workerError('action_failed', formatChatCliExecError(agent, error))
+    }
+
+    const attemptParsed = parseOrcaAgentLaunchJson(rawOutput)
+    if (!attemptParsed) {
+      throw workerError(
+        'action_failed',
+        'orca agent launch 返回了无法解析的响应，请重试或切换为 CLI (终端) 模式'
+      )
+    }
+    if (!attemptParsed.ok) {
+      if (hasNextSelector && isSelectorNotFoundError(attemptParsed.code, attemptParsed.message)) {
+        log(
+          `launchAgentWithSurface: selector "${selector}" returned selector_not_found, retrying with "${selectors[i + 1]}"`
+        )
+        continue
+      }
+      throw workerError(
+        'action_failed',
+        formatChatRefusalMessage(agent, attemptParsed.code, attemptParsed.message)
+      )
+    }
+
+    parsed = attemptParsed
+    break
   }
 
-  const parsed = parseOrcaAgentLaunchJson(rawOutput)
   if (!parsed) {
     throw workerError(
       'action_failed',
-      'orca agent launch 返回了无法解析的响应，请重试或切换为 CLI (终端) 模式'
-    )
-  }
-  if (!parsed.ok) {
-    throw workerError(
-      'action_failed',
-      formatChatRefusalMessage(agent, parsed.code, parsed.message)
+      `以聊天 (Chat) 模式启动 ${agent} 失败：未能解析有效的工作区选择器。可尝试切换为 CLI (终端) 模式`
     )
   }
 
@@ -1331,11 +1451,24 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!input.workspaceId?.trim() || !input.agent?.trim()) {
         throw workerError('invalid_params', 'workspaceId 和 agent 均不能为空')
       }
+      const workspaceId = input.workspaceId.trim()
       const surface = normalizeSurfaceParam(input.surface)
+      let workspacePath: string | null = null
+      if (surface === 'chat') {
+        try {
+          const wsRes = await orca.host.call('workspace.list', { includeStatus: false })
+          const matched = (wsRes.workspaces ?? []).find((w) => w.id === workspaceId)
+          if (matched?.path && isLocalHost(matched.hostId)) {
+            workspacePath = matched.path
+          }
+        } catch (error) {
+          orca.log(`agent.launch: workspace.list lookup failed: ${normalizeErrorMessage(error)}`)
+        }
+      }
       const launched = await launchAgentWithSurface(
         {
-          workspaceId: input.workspaceId.trim(),
-          workspacePath: null,
+          workspaceId,
+          workspacePath,
           agent: input.agent.trim(),
           prompt: input.prompt?.trim() || undefined,
           surface,

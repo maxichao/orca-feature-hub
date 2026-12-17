@@ -41,6 +41,7 @@ import {
 } from './store'
 import * as main from './worker'
 import {
+  buildWorktreeCliSelectors,
   capChatCliPrompt,
   launchAgentWithSurface,
   parseOrcaAgentLaunchJson,
@@ -1190,7 +1191,7 @@ describe('worker integration', () => {
         '--agent',
         'antigravity',
         '--worktree',
-        'id:ws-order-sync',
+        'path:/fake/wt/order-sync',
         '--surface',
         'chat',
         '--prompt',
@@ -1528,7 +1529,7 @@ describe('worker integration', () => {
     assert.equal(capturedArgs[1], 'launch')
     assert.ok(capturedArgs.includes('--surface'))
     assert.equal(capturedArgs[capturedArgs.indexOf('--surface') + 1], 'chat')
-    assert.equal(capturedArgs[capturedArgs.indexOf('--worktree') + 1], 'id:ws-1')
+    assert.equal(capturedArgs[capturedArgs.indexOf('--worktree') + 1], 'path:/repos/order')
     assert.ok(capturedArgs.includes('--focus'))
     assert.ok(capturedArgs.includes('--json'))
     const promptArg = capturedArgs[capturedArgs.indexOf('--prompt') + 1]
@@ -1625,6 +1626,318 @@ describe('worker integration', () => {
 
     // 6. Parser handles malformed strings safely
     assert.equal(parseOrcaAgentLaunchJson('not json at all'), null)
+  })
+
+  test('buildWorktreeCliSelectors normalizes Orca workspace IDs, orders path fallback, and deduplicates cleanly', () => {
+    // wt2: identity format -> identity:<id>, then path:<workspacePath> fallback
+    assert.deepEqual(
+      buildWorktreeCliSelectors('wt2:local:order-sync-01', 'D:/project/order-service'),
+      ['identity:wt2:local:order-sync-01', 'path:D:/project/order-service']
+    )
+    assert.deepEqual(buildWorktreeCliSelectors('wt2:local:order-sync-01', null), [
+      'identity:wt2:local:order-sync-01'
+    ])
+
+    // worktree:<repo>::<path> -> strip redundant worktree: prefix -> id:<repo>::<path>
+    assert.deepEqual(
+      buildWorktreeCliSelectors('worktree:repo-1::/Users/alice/order-service', '/Users/alice/order-service'),
+      ['id:repo-1::/Users/alice/order-service', 'path:/Users/alice/order-service']
+    )
+    assert.deepEqual(
+      buildWorktreeCliSelectors('worktree:repo-1::D:/project/order-service'),
+      ['id:repo-1::D:/project/order-service']
+    )
+
+    // <repo>::<path> -> id:<repo>::<path>, then path:<workspacePath>
+    assert.deepEqual(
+      buildWorktreeCliSelectors('repo-1::/Users/alice/order-service', '/Users/alice/order-service'),
+      ['id:repo-1::/Users/alice/order-service', 'path:/Users/alice/order-service']
+    )
+
+    // folder:<id> -> keep as-is, then path:<workspacePath>
+    assert.deepEqual(buildWorktreeCliSelectors('folder:abc', '/Users/alice/notes'), [
+      'folder:abc',
+      'path:/Users/alice/notes'
+    ])
+    assert.deepEqual(buildWorktreeCliSelectors('folder:abc', null), ['folder:abc'])
+
+    // Opaque UUID/id + workspacePath -> path:<workspacePath> FIRST, id:<uuid> fallback
+    assert.deepEqual(buildWorktreeCliSelectors('abc-123', '/Users/alice/order-service'), [
+      'path:/Users/alice/order-service',
+      'id:abc-123'
+    ])
+    assert.deepEqual(buildWorktreeCliSelectors('abc-123', null), ['id:abc-123'])
+    assert.deepEqual(buildWorktreeCliSelectors('abc-123', '   '), ['id:abc-123'])
+
+    // Already-prefixed selectors keep their prefix and deduplicate identical path selectors
+    assert.deepEqual(
+      buildWorktreeCliSelectors('identity:wt2:local:xyz', 'D:/project/order-service'),
+      ['identity:wt2:local:xyz', 'path:D:/project/order-service']
+    )
+    assert.deepEqual(buildWorktreeCliSelectors('id:repo-1::/repos/a', '/repos/a'), [
+      'id:repo-1::/repos/a',
+      'path:/repos/a'
+    ])
+    assert.deepEqual(
+      buildWorktreeCliSelectors('path:/Users/alice/order-service', '/Users/alice/order-service'),
+      ['path:/Users/alice/order-service']
+    )
+  })
+
+  test('launchAgentWithSurface retries with path fallback on selector_not_found and preserves detailed error messages on failure', async () => {
+    const opened: string[] = []
+    const logs: string[] = []
+    const fakeHost = {
+      has: () => true,
+      call: (async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'workspace.open') {
+          opened.push(String(params?.workspaceId ?? ''))
+          return { opened: true }
+        }
+        throw new Error(`unexpected host method ${method}`)
+      }) as Parameters<typeof launchAgentWithSurface>[1]['host']['call']
+    }
+
+    // 1. Non-zero CLI error with JSON selector_not_found falls back to path:<workspacePath> and succeeds
+    const attemptedSelectors1: string[] = []
+    const retryOnThrowRes = await launchAgentWithSurface(
+      {
+        workspaceId: 'wt2:local:order-sync-01',
+        workspacePath: 'D:/project/order-service',
+        agent: 'codex',
+        surface: 'chat',
+        focus: true
+      },
+      {
+        host: fakeHost,
+        log: (msg) => logs.push(msg),
+        execOrcaCli: async (args) => {
+          const selector = args[args.indexOf('--worktree') + 1]
+          attemptedSelectors1.push(selector)
+          if (attemptedSelectors1.length === 1) {
+            const err = new Error('Command failed') as Error & { stdout?: string }
+            err.stdout = JSON.stringify({
+              ok: false,
+              error: {
+                code: 'selector_not_found',
+                message: 'No worktree matched identity:wt2:local:order-sync-01'
+              }
+            })
+            throw err
+          }
+          return JSON.stringify({
+            ok: true,
+            result: {
+              launch: {
+                outcome: { kind: 'structured', handle: 'chat-retry-ok' },
+                orcaSessionId: 'orca_session_id:retry-ok'
+              }
+            }
+          })
+        }
+      }
+    )
+    assertStrictJson(retryOnThrowRes)
+    assert.deepEqual(attemptedSelectors1, [
+      'identity:wt2:local:order-sync-01',
+      'path:D:/project/order-service'
+    ])
+    assert.equal(retryOnThrowRes.surface, 'chat')
+    assert.equal(retryOnThrowRes.sessionId, 'orca_session_id:retry-ok')
+    assert.deepEqual(opened, ['wt2:local:order-sync-01'])
+    assert.ok(logs.some((l) => l.includes('selector_not_found')))
+
+    // 2. Exit-0 JSON `{ ok: false, error: { code: 'selector_not_found' } }` also retries next candidate
+    const attemptedSelectors2: string[] = []
+    const retryOnJsonRes = await launchAgentWithSurface(
+      {
+        workspaceId: 'worktree:repo-1::/Users/alice/order-service',
+        workspacePath: '/Users/alice/order-service',
+        agent: 'claude',
+        surface: 'chat',
+        focus: false
+      },
+      {
+        host: fakeHost,
+        execOrcaCli: async (args) => {
+          const selector = args[args.indexOf('--worktree') + 1]
+          attemptedSelectors2.push(selector)
+          if (attemptedSelectors2.length === 1) {
+            return JSON.stringify({
+              ok: false,
+              error: {
+                code: 'selector_not_found',
+                message: 'No worktree matched id:repo-1::/Users/alice/order-service'
+              }
+            })
+          }
+          return JSON.stringify({
+            ok: true,
+            result: {
+              launch: {
+                outcome: { kind: 'structured', handle: 'chat-retry-json' },
+                sessionId: 'sess-retry-json'
+              }
+            }
+          })
+        }
+      }
+    )
+    assert.deepEqual(attemptedSelectors2, [
+      'id:repo-1::/Users/alice/order-service',
+      'path:/Users/alice/order-service'
+    ])
+    assert.equal(retryOnJsonRes.surface, 'chat')
+    assert.equal(retryOnJsonRes.sessionId, 'sess-retry-json')
+
+    // 3. When all candidate selectors fail, error preserves exact error.message (and code)
+    const attemptedSelectors3: string[] = []
+    await assert.rejects(
+      () =>
+        launchAgentWithSurface(
+          {
+            workspaceId: 'wt2:local:missing-ws',
+            workspacePath: 'D:/project/missing-service',
+            agent: 'antigravity',
+            surface: 'chat',
+            focus: false
+          },
+          {
+            host: fakeHost,
+            execOrcaCli: async (args) => {
+              const selector = args[args.indexOf('--worktree') + 1]
+              attemptedSelectors3.push(selector)
+              const err = new Error('exit 1') as Error & { stderr?: string }
+              err.stderr = JSON.stringify({
+                ok: false,
+                error: {
+                  code: 'selector_not_found',
+                  message: `Workspace selector "${selector}" did not match any worktree`
+                }
+              })
+              throw err
+            }
+          }
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof Error)
+        assert.match(err.message, /以聊天 \(Chat\) 模式启动 antigravity 失败/)
+        assert.match(
+          err.message,
+          /Workspace selector "path:D:\/project\/missing-service" did not match any worktree/
+        )
+        assert.match(err.message, /selector_not_found/)
+        return true
+      }
+    )
+    assert.deepEqual(attemptedSelectors3, [
+      'identity:wt2:local:missing-ws',
+      'path:D:/project/missing-service'
+    ])
+
+    // 4. Non-selector_not_found errors do NOT retry and preserve exact error.message
+    let nonRetryCalls = 0
+    await assert.rejects(
+      () =>
+        launchAgentWithSurface(
+          {
+            workspaceId: 'wt2:local:order-sync-01',
+            workspacePath: 'D:/project/order-service',
+            agent: 'codex',
+            surface: 'chat',
+            focus: false
+          },
+          {
+            host: fakeHost,
+            execOrcaCli: async () => {
+              nonRetryCalls += 1
+              return JSON.stringify({
+                ok: false,
+                error: {
+                  code: 'daemon_unavailable',
+                  message: 'Orca daemon IPC socket is not listening'
+                }
+              })
+            }
+          }
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof Error)
+        assert.match(err.message, /Orca daemon IPC socket is not listening/)
+        assert.match(err.message, /daemon_unavailable/)
+        return true
+      }
+    )
+    assert.equal(nonRetryCalls, 1)
+
+    // 5. Panel `agent.launch` handler looks up workspacePath for local wt2: workspaces and falls back to path: on selector_not_found
+    const panelAttemptedSelectors: string[] = []
+    setOrcaCliExecutor(async (args) => {
+      const selector = args[args.indexOf('--worktree') + 1]
+      panelAttemptedSelectors.push(selector)
+      if (panelAttemptedSelectors.length === 1) {
+        const err = new Error('exit 1') as Error & { stdout?: string }
+        err.stdout = JSON.stringify({
+          ok: false,
+          error: {
+            code: 'selector_not_found',
+            message: 'identity selector not found'
+          }
+        })
+        throw err
+      }
+      return JSON.stringify({
+        ok: true,
+        result: {
+          launch: {
+            outcome: { kind: 'structured', handle: 'chat-panel-fallback' },
+            orcaSessionId: 'orca_session_id:panel-fallback'
+          }
+        }
+      })
+    })
+    try {
+      const panelHost = mockHost({
+        results: {
+          'project.list': () => ({ projects: [], truncated: false }),
+          'workspace.list': () => ({
+            workspaces: [
+              {
+                id: 'wt2:local:panel-order-1',
+                kind: 'worktree',
+                name: 'order-sync',
+                project: 'order-service',
+                projectId: 'p-order',
+                path: 'D:/project/order-service',
+                branch: 'feature/order-sync',
+                hostId: 'local'
+              }
+            ],
+            truncated: false
+          }),
+          'workspace.readContext': () => null,
+          'agents.list': () => ({ agents: [] }),
+          'statusBar.update': () => ({ ok: true }),
+          'workspace.open': () => ({ opened: true })
+        }
+      })
+      const worker = await mountWorker(main, { host: panelHost })
+      const panelRes = await worker.request('agent.launch', {
+        workspaceId: 'wt2:local:panel-order-1',
+        agent: 'codex',
+        surface: 'chat'
+      })
+      assertStrictJson(panelRes)
+      assert.equal(panelRes.surface, 'chat')
+      assert.equal(panelRes.sessionId, 'orca_session_id:panel-fallback')
+      assert.deepEqual(panelAttemptedSelectors, [
+        'identity:wt2:local:panel-order-1',
+        'path:D:/project/order-service'
+      ])
+      await worker.deactivate()
+    } finally {
+      setOrcaCliExecutor(null)
+    }
   })
 
   test('worker cross-agent handlers: previewContext, launchCrossAgent (chat & terminal), focusCrossAgent (chat, live terminal & fallback), and clearCrossAgent', async () => {
@@ -1797,7 +2110,7 @@ describe('worker integration', () => {
       assert.equal(launchCliCall.args[2], '--agent')
       assert.equal(launchCliCall.args[3], 'antigravity')
       assert.equal(launchCliCall.args[4], '--worktree')
-      assert.equal(launchCliCall.args[5], 'id:ws-order-1')
+      assert.equal(launchCliCall.args[5], `path:${orderDir}`)
       assert.equal(launchCliCall.args[6], '--surface')
       assert.equal(launchCliCall.args[7], 'chat')
       assert.equal(launchCliCall.args[8], '--prompt')

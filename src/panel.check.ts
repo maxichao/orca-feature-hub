@@ -1,6 +1,7 @@
 // Scenarios for `orca plugin check`: renders the panel with the real worker on a fresh mock host.
 import { defineCheck } from 'orca/testing'
 import { STORAGE_KEY } from './store'
+import { showcaseGroupingSnapshot, showcaseSnapshot } from './showcase'
 
 const baseProjects = [
   { id: 'proj-order', name: 'order-service', kind: 'git', hostId: 'local', path: '/nonexistent/order', hidden: false },
@@ -90,7 +91,34 @@ const fiftyWorkspaces = Array.from({ length: 50 }, (_, i) => ({
   status: { state: i % 4 === 0 ? 'working' : 'inactive', unread: false, terminalCount: i % 2, lastActivityAt: null }
 }))
 
+const communityResults = {
+  'project.list': { projects: showcaseSnapshot.projects, truncated: false },
+  'workspace.list': {
+    workspaces: Object.values(showcaseSnapshot.workspaces).map((workspace) => ({
+      ...workspace,
+      project: workspace.projectName,
+      status: workspace.agent
+    })),
+    truncated: false
+  },
+  'workspace.readContext': null,
+  'agents.list': { agents: [] },
+  'statusBar.update': { ok: true }
+}
+const communityStorage = {
+  [STORAGE_KEY]: { version: 1, focus: null, features: showcaseSnapshot.features }
+}
+
 export default defineCheck({
+  communityOverview: {
+    storage: communityStorage,
+    results: communityResults
+  },
+  communityAutoGroup: {
+    persisted: { plugin: { 'hub.activeView': { kind: 'auto-group' } } },
+    storage: { [STORAGE_KEY]: { version: 1, focus: null, features: showcaseGroupingSnapshot.features } },
+    results: communityResults
+  },
   empty: {
     results: {
       'project.list': { projects: baseProjects, truncated: false },

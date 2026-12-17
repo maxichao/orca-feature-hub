@@ -1,6 +1,26 @@
-# 跨项目需求管家 (`feature-hub`)
+# 跨项目需求管家 / Feature Hub (`feature-hub`)
 
-面向多仓库微服务开发场景的 Orca 右侧栏插件（当前版本 `v0.2.3`）：按 **需求（Feature）** 维度聚合跨仓 Git Worktree 与本地特性分支，提供自动归组、Git 与智能体实时状态监控、**跨仓智能体（支持聊天 Chat / CLI 终端双启动方式、跨仓上下文汇总与一键切回会话）**、一键跳转 / 安全切分支 / 建独立 Worktree、跨仓批量建分支，以及隐藏无关仓库的左侧栏专注模式。
+[English](README.en.md) · [MIT 许可证](LICENSE) · [项目主页](https://github.com/maxichao/orca-feature-hub)
+
+![Feature Hub：多仓分支汇合成一个需求](assets/cover.png)
+
+面向多仓库微服务开发场景的 Orca 右侧栏插件（当前版本 `v0.2.4`）：按 **需求（Feature）** 维度聚合跨仓 Git Worktree 与本地特性分支，提供自动归组、Git 与智能体实时状态监控、**跨仓智能体（支持聊天 Chat / CLI 终端双启动方式、跨仓上下文汇总与一键切回会话）**、一键跳转 / 安全切分支 / 建独立 Worktree、跨仓批量建分支，以及隐藏无关仓库的左侧栏专注模式。
+
+例如，一个“统一结账”需求同时修改 `checkout-web`、`order-service` 和 `payment-api`：用相同的 `feature/unified-checkout` 分支串起三个仓库，集中查看每仓状态，按需将跨仓上下文交给所选智能体。插件不会替你完成代码合并。
+
+## 最短使用流程
+
+1. 在 Orca 中加入需要协作的本地 Git 仓库，安装并由你确认插件授权。
+2. 打开右侧栏 **跨项目需求管家**，点击 **自动归组**，预览分支匹配结果，再新建需求或并入已有需求。也可手动新建需求并关联仓。
+3. 查看分支、改动数、ahead/behind 与智能体状态；点 **跳转** 返回工作区。需要新分支时，使用 **批量建分支** 并确认仓库及基线；每仓失败独立报告。
+4. 需要联合分析时，点击 **跨仓智能体**，预览上下文，选择目标工作区、智能体、Chat 或 CLI，以及是否包含 Git / 历史对话摘要，然后由你决定启动。
+5. 使用 **专注** 暂时隐藏无关 Git 仓库；退出时恢复原显示状态。完成后将需求归档。
+
+![真实面板：统一结账的跨仓分支及 Git / 智能体状态](assets/feature-overview.png)
+
+![真实自动归组面板：相同分支归为一个需求](assets/auto-group.png)
+
+展示图使用真实面板代码、本机 Orca 组件渲染器和虚构数据离线生成；没有截取真实用户界面，没有操作真实业务仓库或启动会话。原始面板图与复现步骤见 [展示资源说明](assets/README.md)。
 
 ## 核心能力
 
@@ -33,18 +53,18 @@ orca plugin system on
 
 ## 安装（macOS & Windows）
 
-> 以下命令在 macOS（Terminal / zsh）与 Windows（PowerShell / Git Bash）中完全一致。请将 `<owner>` 替换为实际的 GitHub 用户名或组织名。
+> 以下命令在 macOS（Terminal / zsh）与 Windows（PowerShell / Git Bash）中完全一致。公开仓库所有者为 `maxichao`；私有仓库示例中的 `<owner>` 请替换为实际所有者。这些是用户自行执行的安装步骤，不代表社区收录或官方审核。
 
 ### 1. 从公开 GitHub 仓库安装
 
 ```sh
-orca plugin install <owner>/orca-feature-hub
+orca plugin install maxichao/orca-feature-hub
 ```
 
 指定某个版本标签或分支（可选）：
 
 ```sh
-orca plugin install <owner>/orca-feature-hub@v0.2.3
+orca plugin install maxichao/orca-feature-hub@v0.2.4
 ```
 
 ### 2. 从私有 GitHub 仓库安装
@@ -68,16 +88,16 @@ Orca 使用本机 Git 凭据拉取仓库（不会交互式弹窗提示密码，�
 
 ### 3. 首次安装授权（`--approve`）
 
-本插件运行在 `trusted-worker` 中，用于读取/创建工作区、拉起智能体与扫描本地分支。首次执行 `orca plugin install` 时，Orca 会先输出所需权限清单与内容指纹（exit code `3`，`approval_required`），不会直接写入文件。确认权限后，复制提示的指纹重新执行：
+本插件运行在 `trusted-worker` 中，以你的系统账户权限执行本机 Node 代码，用于读取/创建工作区、拉起智能体与扫描本地分支。首次执行 `orca plugin install` 时，Orca 会先输出所需权限清单与内容指纹（exit code `3`，`approval_required`），未授权不会安装插件。请你阅读来源、权限和下面的数据流，确认后才使用该次命令返回的指纹重新执行；不要直接照抄占位符：
 
 ```sh
-orca plugin install <owner>/orca-feature-hub --approve <fingerprint>
+orca plugin install maxichao/orca-feature-hub --approve <fingerprint>
 ```
 
 安装完成后，可在右侧栏打开 **跨项目需求管家** 面板，或运行：
 
 ```sh
-orca plugin open <owner>.feature-hub:feature-hub
+orca plugin open maxichao.feature-hub --panel feature-hub
 ```
 
 ## 更新与管理
@@ -98,13 +118,12 @@ orca plugin update <pluginKey>
 
 ## 本地开发与验证
 
-克隆仓库后，可使用以下命令校验、测试、渲染检查并在本地加载开发版插件：
+克隆仓库后，可使用以下命令离线校验、测试与渲染检查。`test` 和 `check` 会执行代码，请仅对信任的代码运行：
 
 ```sh
 orca plugin validate .
 orca plugin test .
 orca plugin check .
-orca plugin dev load .
 ```
 
 如需 JSON 输出用于自动化脚本：
@@ -114,3 +133,49 @@ orca plugin validate . --json
 orca plugin test . --json
 orca plugin check . --json
 ```
+
+无需编译步骤：Orca 直接加载 TypeScript/TSX；`check` 会校验清单并渲染各测试场景，不等同于完整 TypeScript 类型检查。
+
+## 权限、数据流与隐私
+
+| 清单权限 | 实际用途 |
+| --- | --- |
+| `workspace:read` | 读取项目、工作区路径、分支及状态，响应工作区事件 |
+| `workspace:write` | 跳转工作区、聚焦会话、专注模式显示/隐藏项目 |
+| `workspace:create` | 创建分支与 Worktree；项目的 setup 脚本可能按 Orca 设置执行 |
+| `agent:read` | 读取智能体状态和状态变更 |
+| `agent:launch` | 在选定工作区启动所选智能体，Chat 或 CLI 模式 |
+| `storage:own` | 保存需求、关联关系、会话绑定和专注状态 |
+
+清单保持以上六项权限；publisher 由 GitHub 仓库所有者推断，不显式声明。`trusted-worker` **不是文件系统沙箱**：Node worker 可调用本机 Git / Orca CLI，并在系统临时目录写文件。`Git` 用于分支扫描、提交记录、Diff Stat、改动文件名及安全切分支；`Orca CLI` 用于近期会话查询与 Chat 启动。主目录有未提交改动时安全切分支会被拒绝；需要并行工作请建独立 Worktree。
+
+数据流：本地项目与 Git → worker 汇总 → 需求面板/预览 → 你选定的智能体。跨仓上下文可包含本地绝对路径、分支、基线提交记录、Diff Stat、未提交文件名、备注与 MR/PR 链接，以及近 14 天每仓至多 3 条历史对话的标题、初始提示词和末条回复节选；Git 与历史摘要可在面板中选择是否包含。完整 Markdown 快照写入系统临时目录的 `orca-feature-hub` 子目录，内联提示可能按长度截断，所选智能体可按提示查阅完整文件；此文件不会由插件自动上传为公开展示图。
+
+历史查询依赖本机 Orca CLI 的可用性与现有设置；无法读取时会降级。**本清单没有 `history:read` 权限；历史摘要通过本机 CLI 获取，不表示授予了该宿主 API 权限。** 不要把 capabilities 当作 Node 的系统访问限制。所选智能体及其模型服务可能接收提示和文件内容，请遵循其数据政策、仓库保密要求与企业配置；关闭 Git / 历史摘要也不会消除备注、路径和你自己输入的敏感信息。启动前检查预览，避免把凭据或私人对话放进备注与提示，必要时在使用后清理临时快照。面板上的 **待确认** 状态应由人处理，插件不会代你批准权限。
+
+## 排错
+
+| 情况 | 处理 |
+| --- | --- |
+| `approval_required` / `approval_stale` | 阅读来源和当前权限，仅由你决定是否使用该次返回的 `--approve` 命令 |
+| `plugin_system_disabled` | 在 Settings → Plugins 启用插件系统 |
+| 面板找不到 | `orca plugin list --json` 查看实际 plugin key，然后 `orca plugin open <pluginKey> --panel feature-hub`；本地目录安装通常是 `local.feature-hub` |
+| 归组没有候选 | 确认仓库已加入 Orca、分支存在于本机且不是被过滤的主干；点击刷新 |
+| Git 状态不可用 | 检查本机 Git、路径、访问权限及上游配置；远程主机不会按本地 Git 扫描 |
+| 切分支被拦截 | 先自行提交/暂存处理改动，或改用独立 Worktree；插件不会丢弃改动 |
+| Chat 无法启动 | 检查所选智能体安装与 Chat 支持、Orca CLI 和工作区定位；根据提示选择 CLI，或查看回退说明 |
+| 历史摘要缺失 | 检查本机 CLI 与历史功能是否可用，不为补摘要自动开启历史设置 |
+| 私有仓库安装失败 | 在运行 Orca 的主机配置 Git 凭据，勿将 Token 写进 URL |
+
+## 版本说明
+
+- `0.2.4`：MIT 开源材料、双语说明、原创图标/封面和脱敏真实组件展示；保留 `0.2.3` 功能、最低版本及六项权限，运行时逻辑未变。
+- `0.2.3`：规范化 Chat 启动的 CLI Worktree selector，并提供路径回退（`d709fb6`）。
+- `0.2.2`：Windows Orca CLI 路径与环境修复，卡片表单就地展开。
+- `0.2.1`：Chat / CLI 双启动方式。
+- `0.2.0`：跨仓上下文智能体。
+- `0.1.0`：需求管理、自动归组、状态、批量 Worktree 与专注模式。
+
+## 许可证
+
+[MIT License](LICENSE)，Copyright (c) 2026 maxichao。社区目录索引和官方审核状态独立于本仓库发布，本文不作已收录或已审核声明。

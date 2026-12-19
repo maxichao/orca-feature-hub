@@ -35,6 +35,7 @@ import {
 import type {
   AgentState,
   AgentSurface,
+  BotInfo,
   AutoGroupCandidate,
   BatchCreateRepoResult,
   CrossAgentTargetOption,
@@ -124,6 +125,9 @@ const formSelectedWorkspacesAtom = atom<string[]>('form.selectedWorkspaces', [])
 const formSelectedBranchRefsAtom = atom<string[]>('form.selectedBranchRefs', [])
 
 const formAgentAtom = atom<string>('form.agent', 'antigravity', { persist: 'plugin' })
+const useBotAtom = atom('cross.useBot', false)
+const botsAtom = atom<BotInfo[]>('cross.bots', [])
+const botNameAtom = atom('cross.botName', '')
 const formSurfaceAtom = atom<AgentSurface>('form.surface', 'chat', { persist: 'plugin' })
 const formPromptAtom = atom<string>('form.prompt', '')
 
@@ -456,6 +460,7 @@ function toggleCrossAgentDrawer(featureId: string): void {
   set(crossPreviewAtom, null)
   set(crossPreviewErrorAtom, null)
   set(crossTargetWorkspaceAtom, '')
+  set(useBotAtom, false)
   set(crossAgentDrawerFeatureIdAtom, featureId)
   void loadCrossAgentPreview(featureId, { includeGit: true, includeConversations: true })
 }
@@ -482,22 +487,22 @@ async function handleLaunchCrossAgentSubmit(
   fallbackTargetWorkspaceId: string
 ): Promise<void> {
   const agent = read(formAgentAtom) || 'antigravity'
-  const surface = readSelectedSurface()
+  const surface = read(useBotAtom) ? 'bot' : readSelectedSurface()
+  const bot = read(botsAtom).find(b => b.name === read(botNameAtom))
   const targetWorkspaceId = read(crossTargetWorkspaceAtom).trim() || fallbackTargetWorkspaceId
   const userPrompt = read(crossUserPromptAtom).trim()
   const includeGit = read(crossIncludeGitAtom)
   const includeConversations = read(crossIncludeConversationsAtom)
 
-  if (!targetWorkspaceId) {
-    set(feedbackAtom, { tone: 'warning', title: '请选择一个宿主工作区' })
+  if (surface === 'bot' ? !bot : !targetWorkspaceId) {
+    set(feedbackAtom, { tone: 'warning', title: surface === 'bot' ? '请选择 Bot' : '请选择一个宿主工作区' })
     return
   }
 
   const res = await runAction(() =>
     plugin.request('feature.launchCrossAgent', {
       featureId,
-      targetWorkspaceId,
-      agent,
+      ...(surface === 'bot' && bot ? { botName: bot.name, agent: bot.agent } : { targetWorkspaceId, agent }),
       surface,
       ...(userPrompt ? { userPrompt } : {}),
       includeGit,
@@ -568,6 +573,12 @@ function formatBatchFeedback(
   featureName: string,
   results: readonly BatchCreateRepoResult[]
 ): FeedbackState {
+  if (results.some(r => r.status === 'creating')) {
+    return { tone: 'success', title: `「${featureName}」已提交后台创建，请在需求卡片查看进度` }
+  }
+  if (results.every(r => r.status === 'skipped')) {
+    return { tone: 'warning', title: '已跳过重复创建', details: results.map(r => `${r.projectName} · ${r.error}`) }
+  }
   const okItems = results.filter((r) => r.ok)
   const failItems = results.filter((r) => !r.ok)
   const details: string[] = []
@@ -1758,6 +1769,17 @@ function buildFallbackHostTargets(
   return options
 }
 
+async function selectCrossSurface(value: string): Promise<void> {
+  set(useBotAtom, value === 'bot')
+  if (value !== 'bot') {
+    set(formSurfaceAtom, value === 'terminal' ? 'terminal' : 'chat')
+    return
+  }
+  const bots = (await plugin.request('bot.list').catch(() => [])).filter(b => !b.paused)
+  set(botsAtom, bots)
+  set(botNameAtom, (bots.find(b => b.name === 'PM') ?? bots[0])?.name ?? '')
+}
+
 function renderCrossAgentDrawer(
   feature: FeatureGroup,
   snapshot: DashboardSnapshot,
@@ -1855,24 +1877,35 @@ function renderCrossAgentDrawer(
         </Box>
       ) : null}
 
-      <Select
-        label="选择智能体"
-        value={read(formAgentAtom)}
-        options={AGENT_OPTIONS}
-        disabled={busy}
-        onChange={(v) => set(formAgentAtom, v)}
-      />
-
       <RadioGroup
         label="启动方式"
-        orientation="horizontal"
-        value={readSelectedSurface()}
-        options={SURFACE_OPTIONS}
+        value={read(useBotAtom) ? 'bot' : readSelectedSurface()}
+        options={[{ value: 'bot', label: 'Bot（推荐，跨仓编排）' }, ...SURFACE_OPTIONS]}
         disabled={busy}
-        onChange={(v) => set(formSurfaceAtom, v === 'terminal' ? 'terminal' : 'chat')}
+        onChange={selectCrossSurface}
       />
 
-      {hostOptions.length > 0 ? (
+      {read(useBotAtom) ? (
+        read(botsAtom).length ? (
+          <Select
+            label="交给 Bot"
+            value={read(botNameAtom)}
+            options={read(botsAtom).map(b => ({ value: b.name, label: b.name }))}
+            disabled={busy}
+            onChange={v => set(botNameAtom, v)}
+          />
+        ) : <Text size="xs" tone="warning">暂无可用 Bot，请确认 Bot 已启用。</Text>
+      ) : (
+        <Select
+          label="选择智能体"
+          value={read(formAgentAtom)}
+          options={AGENT_OPTIONS}
+          disabled={busy}
+          onChange={(v) => set(formAgentAtom, v)}
+        />
+      )}
+
+      {read(useBotAtom) ? null : hostOptions.length > 0 ? (
         <Select
           label="宿主工作区"
           value={selectedHostWorkspaceId}
@@ -1903,10 +1936,10 @@ function renderCrossAgentDrawer(
           size="xs"
           tone="accent"
           icon="bot"
-          disabled={busy || previewLoading || !selectedHostWorkspaceId}
+          disabled={busy || previewLoading || (read(useBotAtom) ? !read(botNameAtom) : !selectedHostWorkspaceId)}
           onPress={() => handleLaunchCrossAgentSubmit(feature.id, selectedHostWorkspaceId)}
         >
-          带上下文启动
+          {read(useBotAtom) ? '交给 Bot' : '带上下文启动'}
         </Button>
       </Row>
     </Box>
@@ -2082,6 +2115,19 @@ function renderFeatureCard(
         )}
       </Stack>
 
+      {(snapshot.batchJobs ?? []).filter(job => job.featureId === feature.id).map(job => (
+        <Box key={job.jobId} border radius="sm" padding="xs" gap="xs">
+          <Text size="xs" weight="semibold">
+            {job.branchName} · {job.results.filter(r => r.status !== 'creating').length}/{job.results.length}
+          </Text>
+          {job.results.map(r => (
+            <Text key={r.projectId} size="xs" tone={r.status === 'failed' ? 'danger' : 'neutral'}>
+              {`${r.projectName} · ${r.status === 'creating' ? '创建中' : r.status === 'skipped' ? '跳过' : r.ok ? '成功' : '失败'}${r.error ? ' · ' + r.error : ''}`}
+            </Text>
+          ))}
+        </Box>
+      ))}
+
       {feature.crossAgent ? (
         <Box border="accent" radius="sm" padding="xs" background="muted">
           <Row justify="between" align="center" gap="xs" wrap>
@@ -2097,9 +2143,11 @@ function renderFeatureCard(
                 切回跨仓会话
               </Button>
               <Badge tone="accent">{feature.crossAgent.agent}</Badge>
-              <Badge tone={surfaceBadgeMeta(feature.crossAgent.surface).tone}>
+              {feature.crossAgent.surface === 'bot' ? (
+                <Badge tone="accent">{`Bot · ${feature.crossAgent.botName}`}</Badge>
+              ) : <Badge tone={surfaceBadgeMeta(feature.crossAgent.surface).tone}>
                 {surfaceBadgeMeta(feature.crossAgent.surface).label}
-              </Badge>
+              </Badge>}
               <RelativeTime at={feature.crossAgent.launchedAt} format="short" muted />
             </Row>
             <IconButton

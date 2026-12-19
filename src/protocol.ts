@@ -15,6 +15,15 @@ export type FeatureBranchRef = {
   branch: string
 }
 
+export type CrossSurface = AgentSurface | 'bot'
+export type BotInfo = {
+  id: string
+  name: string
+  agent: string
+  paused: boolean
+  specialty: string | null
+}
+
 export interface FeatureCrossAgent {
   workspaceId: string
   terminalId: string | null
@@ -22,7 +31,9 @@ export interface FeatureCrossAgent {
   launchedAt: number
   hostWorkspaceName: string
   contextFilePath?: string | null
-  surface?: AgentSurface
+  surface?: CrossSurface
+  botName?: string | null
+  chatId?: string | null
   sessionId?: string | null
 }
 
@@ -147,7 +158,15 @@ export type FocusSummary = {
   totalGitProjects: number
 }
 
+export type BatchJob = {
+  jobId: string
+  featureId: string
+  branchName: string
+  results: BatchCreateRepoResult[]
+}
+
 export type DashboardSnapshot = {
+  batchJobs?: BatchJob[]
   features: FeatureGroup[]
   workspaces: Record<string, WorkspaceSnapshot>
   unassignedWorkspaces: WorkspaceSnapshot[]
@@ -160,6 +179,7 @@ export type DashboardSnapshot = {
 }
 
 export type BatchCreateRepoResult = {
+  status?: 'creating' | 'success' | 'failed' | 'skipped'
   projectId: string
   projectName: string
   ok: boolean
@@ -168,6 +188,7 @@ export type BatchCreateRepoResult = {
 }
 
 export type BatchCreateResult = {
+  jobId?: string
   feature: FeatureGroup
   results: BatchCreateRepoResult[]
   snapshot: DashboardSnapshot
@@ -245,7 +266,7 @@ export type ClearCrossAgentResult = {
 declare module 'orca' {
   interface PluginRequests {
     'hub.snapshot': {
-      input?: { refreshGit?: boolean }
+      input: { refreshGit?: boolean } | undefined
       output: DashboardSnapshot
     }
     'feature.create': {
@@ -351,12 +372,14 @@ declare module 'orca' {
       }
       output: FeatureContextPreview
     }
+    'bot.list': { output: BotInfo[] }
     'feature.launchCrossAgent': {
       input: {
         featureId: string
         targetWorkspaceId?: string
         agent: string
-        surface?: AgentSurface
+        surface?: CrossSurface
+        botName?: string
         userPrompt?: string
         includeGit?: boolean
         includeConversations?: boolean

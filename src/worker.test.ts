@@ -1055,9 +1055,69 @@ describe('worker integration', () => {
     await worker.deactivate()
   })
 
+  test('Bot handoff sends full context and reopens the persisted PM chat', async () => {
+    const host = mockHost({
+      results: {
+        'project.list': () => ({ projects: createFixtureProjects(), truncated: false }),
+        'workspace.list': () => ({ workspaces: createFixtureWorkspaces(), truncated: false }),
+        'workspace.readContext': () => null,
+        'agents.list': () => ({ agents: [] }),
+        'statusBar.update': () => ({ ok: true })
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    const calls: string[][] = []
+    const bots = [{ id: 'pm', name: 'PM', paused: false, specialty: '规划', agent: 'codex' }]
+    let polls = 0
+    setOrcaCliExecutor(async args => {
+      calls.push([...args])
+      if (args[1] === 'list') return JSON.stringify({ result: { bots } })
+      if (args[1] === 'chats' && args[2] !== 'open') {
+        const chats = [{ title: '需求', id: 'old', lastActivityAt: 1 }]
+        if (++polls > 1) chats.push({ title: 'plugin:feature-hub: 需求', id: 'new', lastActivityAt: Date.now() })
+        return JSON.stringify({ result: { chats } })
+      }
+      return '{"ok":true}'
+    })
+    try {
+      assert.deepEqual(await worker.request('bot.list'), bots)
+      assert.deepEqual(await worker.request('bot.list'), bots)
+      const { feature } = await worker.request('feature.create', {
+        name: '需求', workspaceIds: ['ws-order-sync'], branchRefs: [{ projectId: 'p-pay', branch: 'topic' }]
+      })
+      const featureId = feature.id
+      const prompt = '完整说明'.repeat(5000)
+      const res = await worker.request('feature.launchCrossAgent', {
+        featureId, surface: 'bot', botName: 'PM', agent: 'codex', includeGit: false,
+        includeConversations: false, userPrompt: prompt
+      })
+      assert.equal(res.crossAgent.chatId, 'new')
+      const markdown = readFileSync(res.contextFilePath!, 'utf8')
+      unlinkSync(res.contextFilePath!)
+      assert.ok(markdown.includes(prompt))
+      assert.match(markdown, /workspaceId.*ws-order-sync.*--worktree/)
+      assert.match(markdown, /请勿直接读写主目录文件.*git show <branch>:<path>/)
+      await worker.request('feature.focusCrossAgent', { featureId })
+      const poll = ['bot', 'chats', '--bot', 'PM', '--json']
+      const open = ['bot', 'chats', 'open', 'new', '--bot', 'PM', '--focus', '--json']
+      assert.deepEqual(calls, [
+        ['bot', 'list', '--json'],
+        ['orchestration', 'send', '--from', 'plugin:feature-hub', '--to', 'bot:PM',
+          '--chat', 'new', '--type', 'handoff', '--subject', '需求', '--body-file', res.contextFilePath, '--json'],
+        poll, poll, open, open
+      ])
+    } finally {
+      setOrcaCliExecutor(null)
+      await worker.deactivate()
+    }
+  })
+
   test('batch cross-repo worktree creation handles partial failures and attaches succeeded workspaces', async () => {
     const projects = createFixtureProjects()
     const workspaces = createFixtureWorkspaces()
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let started = 0
     const host = mockHost({
       results: {
         'project.list': () => ({ projects, truncated: false }),
@@ -1085,7 +1145,20 @@ describe('worker integration', () => {
       }
     })
 
-    const worker = await mountWorker(main, { host })
+    // Delay before entering mockHost, which drains outstanding host calls on request.
+    const worker = await mountWorker({
+      ...main,
+      default(api: Parameters<typeof main.default>[0]) {
+        const call = (async (method: string, ...args: unknown[]) => {
+          if (method === 'workspace.create') {
+            started++
+            await gate
+          }
+          return Reflect.apply(api.host.call, api.host, [method, ...args])
+        }) as typeof api.host.call
+        main.default({ ...api, host: { ...api.host, call } })
+      }
+    }, { host })
 
     const batchRes = await worker.request('feature.batchCreateWorktrees', {
       featureName: '跨仓大促需求',
@@ -1096,14 +1169,37 @@ describe('worker integration', () => {
 
     assert.equal(batchRes.feature.name, '跨仓大促需求')
     assert.equal(batchRes.results.length, 3)
-    assert.equal(batchRes.results[0].ok, true)
-    assert.equal(batchRes.results[0].workspaceId, 'ws-new-p-order')
-    assert.equal(batchRes.results[1].ok, false)
-    assert.match(batchRes.results[1].error ?? '', /branch already exists/)
-    assert.equal(batchRes.results[2].ok, true)
-    assert.equal(batchRes.results[2].workspaceId, 'ws-new-p-web')
-
-    assert.deepEqual(batchRes.feature.workspaceIds, ['ws-new-p-order', 'ws-new-p-web'])
+    assert.ok(batchRes.jobId)
+    assert.ok(batchRes.results.every(r => r.status === 'creating'))
+    const featureId = batchRes.feature.id
+    const retry = { featureId, branchName: 'feature/promo-2026', projectIds: ['p-order'] }
+    const duplicate = await worker.request('feature.batchCreateWorktrees', retry)
+    assert.match(duplicate.results[0].error ?? '', /正在创建/)
+    assert.equal(started, 2)
+    await Promise.all([
+      worker.request('feature.update', { id: featureId, notes: '保留修改' }),
+      worker.request('feature.addMrLink', { featureId, label: 'MR', url: 'https://example.org/1' })
+    ])
+    release()
+    async function waitForJob(jobId: string) {
+      for (let n = 0; n < 100; n++) {
+        const snapshot = await worker.request('hub.snapshot', {})
+        const job = snapshot.batchJobs?.find(j => j.jobId === jobId)
+        if (job && job.results.every(r => r.status !== 'creating')) return job.results
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      throw new Error('Job did not finish')
+    }
+    const results = await waitForJob(batchRes.jobId!)
+    assert.deepEqual(results.map(r => r.status), ['success', 'failed', 'success'])
+    assert.match(results[1].error ?? '', /branch already exists/)
+    const reuse = await worker.request('feature.batchCreateWorktrees', retry)
+    assert.match((await waitForJob(reuse.jobId!))[0].error ?? '', /已复用/)
+    assert.equal(host.callsOf('workspace.create').length, 3)
+    const stored = (host.data().storage[STORAGE_KEY] as FeatureHubStoredState).features[0]
+    assert.deepEqual(stored.workspaceIds.sort(), ['ws-new-p-order', 'ws-new-p-web'])
+    assert.equal(stored.notes, '保留修改')
+    assert.equal(stored.mrLinks.length, 1)
     assert.deepEqual(worker.refusals, [])
 
     await worker.deactivate()
@@ -1222,14 +1318,16 @@ describe('worker integration', () => {
 
       // Agent status event triggers hub.updated push
       const postsBefore = worker.posts.length
-      await worker.emit('agent.status.changed', {
+      for (let n = 0; n < 5; n++) await worker.emit('agent.status.changed', {
         workspaceId: 'ws-order-sync',
         workspaceListId: 'ws-order-sync',
         paneKey: 'pane-1',
         state: 'working',
         receivedAt: Date.now()
       })
-      assert.ok(worker.posts.length > postsBefore)
+      assert.equal(worker.posts.length, postsBefore)
+      await new Promise(resolve => setTimeout(resolve, 450))
+      assert.equal(worker.posts.length, postsBefore + 1)
       assert.equal(worker.posts[worker.posts.length - 1].event, 'hub.updated')
 
       // Workspace removed event prunes workspaceId from feature & broadcasts update

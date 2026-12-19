@@ -25,6 +25,8 @@ import type {
   AgentSummary,
   AgentSurface,
   BatchCreateRepoResult,
+  BatchJob,
+  BotInfo,
   CrossAgentTargetOption,
   DashboardSnapshot,
   FeatureCrossAgent,
@@ -596,11 +598,77 @@ function findMainWorkspaceId(
   return null
 }
 
+async function botCommand(args: string[], timeout = 3000) {
+  const response = tryParseJsonObject(await activeOrcaCliExec([...args, '--json'], timeout))
+  if (!response || response.ok === false) {
+    const error = response?.error
+    throw workerError('action_failed', isRecord(error) && nonEmptyString(error.message) || 'Bot 命令失败')
+  }
+  return isRecord(response.result) ? response.result : {}
+}
+
+async function listBots(): Promise<BotInfo[]> {
+  const { bots } = await botCommand(['bot', 'list'])
+  if (!Array.isArray(bots)) return []
+  return bots.filter(isRecord).flatMap(bot => {
+    const name = nonEmptyString(bot.name)
+    const id = nonEmptyString(bot.id)
+    return name && id ? [{
+      id, name, agent: nonEmptyString(bot.agent) ?? name,
+      paused: bot.paused === true, specialty: nonEmptyString(bot.specialty)
+    }] : []
+  })
+}
+
+function openBotChat(bot: string, id: string) {
+  return botCommand(['bot', 'chats', 'open', id, '--bot', bot, '--focus'])
+}
+
+async function findBotChat(bot: string, subject: string, since: number): Promise<string | null> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await new Promise(resolve => setTimeout(resolve, 250))
+    const { chats } = await botCommand(['bot', 'chats', '--bot', bot], 2000).catch(() => ({ chats: [] }))
+    if (!Array.isArray(chats)) continue
+    const matches = chats.filter(isRecord).filter(chat => {
+      const title = nonEmptyString(chat.title)
+      return !chat.closed && nonEmptyString(chat.id) &&
+        (title === subject || title?.endsWith(`plugin:feature-hub: ${subject}`))
+    }).sort((a, b) => Number(b.lastActivityAt) - Number(a.lastActivityAt))
+    const latest = matches[0]
+    if (latest && Number(latest.lastActivityAt) >= since) return nonEmptyString(latest.id)
+  }
+  return null
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   const disposables: Disposable[] = []
   const gitCache = new Map<string, { status: GitRepoStatus | null; checkedAt: number }>()
   const branchCache = new Map<string, { branches: ScannedLocalBranch[]; checkedAt: number }>()
   let inFlightRefresh: Promise<DashboardSnapshot> | null = null
+
+  let writeTail = Promise.resolve()
+  function writeState<T>(operation: (state: FeatureHubStoredState) => Promise<T>): Promise<T> {
+    const result = writeTail.then(async () => operation(await loadState(orca.storage)))
+    writeTail = result.then(() => undefined, () => undefined)
+    return result
+  }
+
+  let jobSequence = 0
+  const jobs: BatchJob[] = []
+  const copyJobs = () => jobs.map(job => ({ ...job, results: job.results.map(r => ({ ...r })) }))
+  const creating = new Set<string>()
+  const queue: Array<() => Promise<void>> = []
+  let running = 0
+  function pump(): void {
+    while (running < 2 && queue.length) {
+      const task = queue.shift()!
+      running++
+      void task().catch(error => orca.log(normalizeErrorMessage(error))).finally(() => {
+        running--
+        pump()
+      })
+    }
+  }
 
   async function fetchProjects(): Promise<ProjectSnapshot[]> {
     const res = await orca.host.call('project.list')
@@ -711,7 +779,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function buildSnapshot(
-    options: { refreshGit?: boolean; stateOverride?: FeatureHubStoredState } = {}
+    options: { refreshGit?: boolean; stateOverride?: FeatureHubStoredState; cachedOnly?: boolean } = {}
   ): Promise<DashboardSnapshot> {
     const refreshGit = options.refreshGit ?? false
     const [state, projects, wsRes, focusedWorkspaceId] = await Promise.all([
@@ -794,9 +862,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (project.kind !== 'git') continue
       if (!isLocalHost(project.hostId)) continue
       const cached = branchCache.get(project.id)
-      if (!refreshGit && cached && now - cached.checkedAt < BRANCH_CACHE_TTL_MS) {
+      if (!refreshGit && cached && (options.cachedOnly || now - cached.checkedAt < BRANCH_CACHE_TTL_MS)) {
         scannedByProject.set(project.id, cached.branches)
-      } else {
+      } else if (!options.cachedOnly) {
         branchScanTargets.push({ id: project.id, path: project.path, hostId: project.hostId })
       }
     }
@@ -806,16 +874,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       const ws = workspaces[wsId]
       if (!ws || ws.kind !== 'worktree') continue
       const cached = gitCache.get(ws.id)
-      if (!refreshGit && cached && now - cached.checkedAt < GIT_CACHE_TTL_MS) {
+      if (!refreshGit && cached && (options.cachedOnly || now - cached.checkedAt < GIT_CACHE_TTL_MS)) {
         ws.git = cached.status
-      } else {
+      } else if (!options.cachedOnly) {
         gitTargets.push({ id: ws.id, path: ws.path, hostId: ws.hostId })
       }
     }
 
     const [freshGit, freshBranches] = await Promise.all([
-      gitTargets.length > 0 ? collectGitStatuses(gitTargets) : Promise.resolve({}),
-      branchScanTargets.length > 0 ? collectLocalBranches(branchScanTargets) : Promise.resolve({})
+      gitTargets.length > 0 ? collectGitStatuses(gitTargets) : Promise.resolve<Record<string, GitRepoStatus | null>>({}),
+      branchScanTargets.length > 0 ? collectLocalBranches(branchScanTargets) : Promise.resolve<Record<string, ScannedLocalBranch[]>>({})
     ])
 
     const checkedAt = Date.now()
@@ -830,7 +898,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       scannedByProject.set(projectId, branches)
     }
 
-    await enrichActiveAgents(workspaces, [...assignedActiveIds])
+    if (!options.cachedOnly) await enrichActiveAgents(workspaces, [...assignedActiveIds])
 
     // Cross-reference scanned local branches with active worktrees and main repo worktrees.
     const mainWorkspaceByProject = new Map<string, string | null>()
@@ -913,6 +981,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     return {
+      batchJobs: copyJobs(),
       features: state.features,
       workspaces,
       unassignedWorkspaces,
@@ -925,11 +994,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  // An older scan can finish after a newer write. Never push it over newer progress.
+  let publishSequence = 0
+  let lastPublished = 0
+  let latestSnapshot: DashboardSnapshot | undefined
   async function publishSnapshot(
     options: { refreshGit?: boolean; stateOverride?: FeatureHubStoredState } = {}
   ): Promise<DashboardSnapshot> {
+    const sequence = ++publishSequence
     const snapshot = await buildSnapshot(options)
+    if (sequence < lastPublished && latestSnapshot) return latestSnapshot
     await syncStatusBar(snapshot)
+    if (sequence < lastPublished && latestSnapshot) return latestSnapshot
+    lastPublished = sequence
+    latestSnapshot = snapshot
     orca.panels.post('hub.updated', snapshot)
     return snapshot
   }
@@ -1131,15 +1209,17 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   disposables.push(
     orca.panels.handle('feature.create', async (input) => {
-      const current = await loadState(orca.storage)
-      let nextState: FeatureHubStoredState
-      let feature
-      try {
-        ;({ state: nextState, feature } = createFeature(current, input))
-      } catch (error) {
-        throw workerError('invalid_params', normalizeErrorMessage(error))
-      }
-      await saveState(orca.storage, nextState)
+      const { nextState, feature } = await writeState(async current => {
+        let nextState: FeatureHubStoredState
+        let feature
+        try {
+          ;({ state: nextState, feature } = createFeature(current, input))
+        } catch (error) {
+          throw workerError('invalid_params', normalizeErrorMessage(error))
+        }
+        await saveState(orca.storage, nextState)
+        return { nextState, feature }
+      })
       const snapshot = await publishSnapshot({ refreshGit: true, stateOverride: nextState })
       return { feature, snapshot }
     })
@@ -1147,19 +1227,21 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   disposables.push(
     orca.panels.handle('feature.update', async (input) => {
-      const current = await loadState(orca.storage)
-      let nextState: FeatureHubStoredState
-      let feature
-      try {
-        ;({ state: nextState, feature } = updateFeature(current, input))
-      } catch (error) {
-        throw workerError('invalid_params', normalizeErrorMessage(error))
-      }
-      // If archiving the currently focused feature, exit focus mode cleanly.
-      if (feature.status === 'archived' && nextState.focus?.featureId === feature.id) {
-        ;({ state: nextState } = await exitFocusOnState(nextState))
-      }
-      await saveState(orca.storage, nextState)
+      const { nextState, feature } = await writeState(async current => {
+        let nextState: FeatureHubStoredState
+        let feature
+        try {
+          ;({ state: nextState, feature } = updateFeature(current, input))
+        } catch (error) {
+          throw workerError('invalid_params', normalizeErrorMessage(error))
+        }
+        // If archiving the currently focused feature, exit focus mode cleanly.
+        if (feature.status === 'archived' && nextState.focus?.featureId === feature.id) {
+          ;({ state: nextState } = await exitFocusOnState(nextState))
+        }
+        await saveState(orca.storage, nextState)
+        return { nextState, feature }
+      })
       const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
       return { feature, snapshot }
     })
@@ -1167,12 +1249,14 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   disposables.push(
     orca.panels.handle('feature.delete', async (input) => {
-      let current = await loadState(orca.storage)
-      if (current.focus?.featureId === input.id) {
-        ;({ state: current } = await exitFocusOnState(current))
-      }
-      const { state: nextState, deleted } = deleteFeature(current, input.id)
-      await saveState(orca.storage, nextState)
+      const { nextState, deleted } = await writeState(async current => {
+        if (current.focus?.featureId === input.id) {
+          ;({ state: current } = await exitFocusOnState(current))
+        }
+        const { state: nextState, deleted } = deleteFeature(current, input.id)
+        await saveState(orca.storage, nextState)
+        return { nextState, deleted }
+      })
       const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
       return { deleted, snapshot }
     })
@@ -1185,18 +1269,20 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (workspaceIds.length === 0 && branchRefs.length === 0) {
         throw workerError('invalid_params', '请选择至少一个工作区或本地分支')
       }
-      const current = await loadState(orca.storage)
-      let nextState: FeatureHubStoredState
-      let feature
-      try {
-        ;({ state: nextState, feature } = attachItemsToFeature(current, input.featureId, {
-          workspaceIds,
-          branchRefs
-        }))
-      } catch (error) {
-        throw workerError('invalid_params', normalizeErrorMessage(error))
-      }
-      await saveState(orca.storage, nextState)
+      const { nextState, feature } = await writeState(async current => {
+        let nextState: FeatureHubStoredState
+        let feature
+        try {
+          ;({ state: nextState, feature } = attachItemsToFeature(current, input.featureId, {
+            workspaceIds,
+            branchRefs
+          }))
+        } catch (error) {
+          throw workerError('invalid_params', normalizeErrorMessage(error))
+        }
+        await saveState(orca.storage, nextState)
+        return { nextState, feature }
+      })
       const snapshot = await publishSnapshot({ refreshGit: true, stateOverride: nextState })
       return { feature, snapshot }
     })
@@ -1204,19 +1290,21 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   disposables.push(
     orca.panels.handle('feature.detachWorkspace', async (input) => {
-      const current = await loadState(orca.storage)
-      let nextState: FeatureHubStoredState
-      let feature
-      try {
-        ;({ state: nextState, feature } = detachWorkspaceFromFeature(
-          current,
-          input.featureId,
-          input.workspaceId
-        ))
-      } catch (error) {
-        throw workerError('invalid_params', normalizeErrorMessage(error))
-      }
-      await saveState(orca.storage, nextState)
+      const { nextState, feature } = await writeState(async current => {
+        let nextState: FeatureHubStoredState
+        let feature
+        try {
+          ;({ state: nextState, feature } = detachWorkspaceFromFeature(
+            current,
+            input.featureId,
+            input.workspaceId
+          ))
+        } catch (error) {
+          throw workerError('invalid_params', normalizeErrorMessage(error))
+        }
+        await saveState(orca.storage, nextState)
+        return { nextState, feature }
+      })
       const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
       return { feature, snapshot }
     })
@@ -1224,18 +1312,20 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   disposables.push(
     orca.panels.handle('feature.detachBranchRef', async (input) => {
-      const current = await loadState(orca.storage)
-      let nextState: FeatureHubStoredState
-      let feature
-      try {
-        ;({ state: nextState, feature } = detachBranchRefFromFeature(current, input.featureId, {
-          projectId: input.projectId,
-          branch: input.branch
-        }))
-      } catch (error) {
-        throw workerError('invalid_params', normalizeErrorMessage(error))
-      }
-      await saveState(orca.storage, nextState)
+      const { nextState, feature } = await writeState(async current => {
+        let nextState: FeatureHubStoredState
+        let feature
+        try {
+          ;({ state: nextState, feature } = detachBranchRefFromFeature(current, input.featureId, {
+            projectId: input.projectId,
+            branch: input.branch
+          }))
+        } catch (error) {
+          throw workerError('invalid_params', normalizeErrorMessage(error))
+        }
+        await saveState(orca.storage, nextState)
+        return { nextState, feature }
+      })
       const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
       return { feature, snapshot }
     })
@@ -1243,20 +1333,22 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   disposables.push(
     orca.panels.handle('feature.addMrLink', async (input) => {
-      const current = await loadState(orca.storage)
-      let nextState: FeatureHubStoredState
-      let feature
-      try {
-        ;({ state: nextState, feature } = addMrLinkToFeature(
-          current,
-          input.featureId,
-          input.label,
-          input.url
-        ))
-      } catch (error) {
-        throw workerError('invalid_params', normalizeErrorMessage(error))
-      }
-      await saveState(orca.storage, nextState)
+      const { nextState, feature } = await writeState(async current => {
+        let nextState: FeatureHubStoredState
+        let feature
+        try {
+          ;({ state: nextState, feature } = addMrLinkToFeature(
+            current,
+            input.featureId,
+            input.label,
+            input.url
+          ))
+        } catch (error) {
+          throw workerError('invalid_params', normalizeErrorMessage(error))
+        }
+        await saveState(orca.storage, nextState)
+        return { nextState, feature }
+      })
       const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
       return { feature, snapshot }
     })
@@ -1264,19 +1356,21 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   disposables.push(
     orca.panels.handle('feature.removeMrLink', async (input) => {
-      const current = await loadState(orca.storage)
-      let nextState: FeatureHubStoredState
-      let feature
-      try {
-        ;({ state: nextState, feature } = removeMrLinkFromFeature(
-          current,
-          input.featureId,
-          input.linkId
-        ))
-      } catch (error) {
-        throw workerError('invalid_params', normalizeErrorMessage(error))
-      }
-      await saveState(orca.storage, nextState)
+      const { nextState, feature } = await writeState(async current => {
+        let nextState: FeatureHubStoredState
+        let feature
+        try {
+          ;({ state: nextState, feature } = removeMrLinkFromFeature(
+            current,
+            input.featureId,
+            input.linkId
+          ))
+        } catch (error) {
+          throw workerError('invalid_params', normalizeErrorMessage(error))
+        }
+        await saveState(orca.storage, nextState)
+        return { nextState, feature }
+      })
       const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
       return { feature, snapshot }
     })
@@ -1289,26 +1383,28 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (workspaceIds.length === 0 && branchRefs.length === 0) {
         throw workerError('invalid_params', '请选择至少一个工作区或本地分支')
       }
-      const current = await loadState(orca.storage)
-      let nextState: FeatureHubStoredState
-      let feature
-      try {
-        if (input.targetFeatureId) {
-          ;({ state: nextState, feature } = attachItemsToFeature(current, input.targetFeatureId, {
-            workspaceIds,
-            branchRefs
-          }))
-        } else {
-          ;({ state: nextState, feature } = createFeature(current, {
-            name: input.name,
-            workspaceIds,
-            branchRefs
-          }))
+      const { nextState, feature } = await writeState(async current => {
+        let nextState: FeatureHubStoredState
+        let feature
+        try {
+          if (input.targetFeatureId) {
+            ;({ state: nextState, feature } = attachItemsToFeature(current, input.targetFeatureId, {
+              workspaceIds,
+              branchRefs
+            }))
+          } else {
+            ;({ state: nextState, feature } = createFeature(current, {
+              name: input.name,
+              workspaceIds,
+              branchRefs
+            }))
+          }
+        } catch (error) {
+          throw workerError('invalid_params', normalizeErrorMessage(error))
         }
-      } catch (error) {
-        throw workerError('invalid_params', normalizeErrorMessage(error))
-      }
-      await saveState(orca.storage, nextState)
+        await saveState(orca.storage, nextState)
+        return { nextState, feature }
+      })
       const snapshot = await publishSnapshot({ refreshGit: true, stateOverride: nextState })
       return { feature, snapshot }
     })
@@ -1426,10 +1522,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
 
       const created = await orca.host.call('workspace.create', createParams)
-      const { state: nextState, feature } = attachItemsToFeature(current, featureId, {
-        workspaceIds: [created.workspaceId]
+      const { nextState, feature } = await writeState(async current => {
+        const { state: nextState, feature } = attachItemsToFeature(current, featureId, {
+          workspaceIds: [created.workspaceId]
+        })
+        await saveState(orca.storage, nextState)
+        return { nextState, feature }
       })
-      await saveState(orca.storage, nextState)
       branchCache.delete(project.id)
       const snapshot = await publishSnapshot({ refreshGit: true, stateOverride: nextState })
       return { workspaceId: created.workspaceId, feature, snapshot }
@@ -1491,199 +1590,186 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   disposables.push(
     orca.panels.handle('feature.batchCreateWorktrees', async (input) => {
-      const branchName = input.branchName?.trim()
+      const branchName = normalizeBranchName(input.branchName)
       if (!branchName) {
         throw workerError('invalid_params', '分支名称不能为空')
       }
-      const uniqueProjectIds = [...new Set((input.projectIds ?? []).filter((id) => id.trim().length > 0))]
+      const uniqueProjectIds = [...new Set((input.projectIds ?? []).map(id => id.trim()).filter(Boolean))]
       if (uniqueProjectIds.length === 0) {
         throw workerError('invalid_params', '请至少选择一个 Git 仓库')
       }
 
-      let state = await loadState(orca.storage)
-      let targetFeature = input.featureId
-        ? state.features.find((f) => f.id === input.featureId)
-        : undefined
-      if (input.featureId && !targetFeature) {
-        throw workerError('invalid_params', `未找到需求: ${input.featureId}`)
+      const feature = await writeState(async state => {
+        if (input.featureId) {
+          const existing = state.features.find(f => f.id === input.featureId)
+          if (!existing) throw workerError('invalid_params', `未找到需求: ${input.featureId}`)
+          return existing
+        }
+        const created = createFeature(state, { name: input.featureName?.trim() || branchName })
+        await saveState(orca.storage, created.state)
+        return created.feature
+      })
+      const snapshot = await buildSnapshot({ cachedOnly: true })
+      const projects = new Map(snapshot.projects.map(p => [p.id, p]))
+      const baseBranch = input.baseBranch?.trim()
+      const jobId = `batch-${Date.now()}-${++jobSequence}`
+      const results: BatchCreateRepoResult[] = uniqueProjectIds.map(projectId => {
+        const project = projects.get(projectId)
+        const result: BatchCreateRepoResult = {
+          projectId, projectName: project?.name ?? projectId, ok: false, status: 'creating'
+        }
+        if (!project || project.kind !== 'git') {
+          result.status = 'failed'
+          result.error = project ? '非 Git 仓库，不支持创建分支工作区' : '仓库不存在'
+          return result
+        }
+        const key = JSON.stringify([projectId, branchName])
+        if (creating.has(key)) {
+          result.status = 'skipped'
+          result.error = '该分支正在创建，已跳过重复请求'
+          return result
+        }
+        creating.add(key)
+        queue.push(async () => {
+          try {
+            const { workspaces } = await orca.host.call('workspace.list', { includeStatus: false })
+            const existing = workspaces.find(w => w.kind === 'worktree' &&
+              w.projectId === projectId && normalizeBranchName(w.branch) === branchName)
+            const workspaceId = existing?.id ?? (await orca.host.call('workspace.create', {
+              projectId, name: branchName,
+              ...(project.hostId ? { hostId: project.hostId } : {}),
+              ...(baseBranch ? { baseBranch } : {})
+            })).workspaceId
+            branchCache.delete(projectId)
+            await writeState(async current => {
+              const { state } = attachItemsToFeature(current, feature.id, { workspaceIds: [workspaceId] })
+              await saveState(orca.storage, state)
+            })
+            result.workspaceId = workspaceId
+            result.ok = true
+            result.status = existing ? 'skipped' : 'success'
+            if (existing) result.error = '分支已存在，已复用 Worktree'
+          } catch (error) {
+            result.status = 'failed'
+            result.error = normalizeErrorMessage(error)
+          } finally {
+            creating.delete(key)
+          }
+          await publishSnapshot()
+        })
+        return result
+      })
+      jobs.push({ jobId, featureId: feature.id, branchName, results })
+      while (jobs.length > 20) {
+        const completed = jobs.findIndex(job => job.results.every(r => r.status !== 'creating'))
+        if (completed < 0 || completed === jobs.length - 1) break
+        jobs.splice(completed, 1)
       }
-
-      const projects = await fetchProjects()
-      const projectMap = new Map(projects.map((p) => [p.id, p]))
-      const baseBranch = input.baseBranch?.trim() || undefined
-
-      const results: BatchCreateRepoResult[] = []
-      const createdWorkspaceIds: string[] = []
-
-      for (const projectId of uniqueProjectIds) {
-        const project = projectMap.get(projectId)
-        if (!project) {
-          results.push({
-            projectId,
-            projectName: projectId,
-            ok: false,
-            error: '仓库不存在'
-          })
-          continue
-        }
-        if (project.kind !== 'git') {
-          results.push({
-            projectId,
-            projectName: project.name,
-            ok: false,
-            error: '非 Git 仓库，不支持创建分支工作区'
-          })
-          continue
-        }
-
-        const createParams: {
-          projectId: string
-          hostId?: string
-          name: string
-          baseBranch?: string
-        } = {
-          projectId: project.id,
-          name: branchName
-        }
-        if (project.hostId && project.hostId.length > 0) {
-          createParams.hostId = project.hostId
-        }
-        if (baseBranch) {
-          createParams.baseBranch = baseBranch
-        }
-
-        try {
-          const created = await orca.host.call('workspace.create', createParams)
-          createdWorkspaceIds.push(created.workspaceId)
-          branchCache.delete(project.id)
-          results.push({
-            projectId: project.id,
-            projectName: project.name,
-            ok: true,
-            workspaceId: created.workspaceId
-          })
-        } catch (error) {
-          results.push({
-            projectId: project.id,
-            projectName: project.name,
-            ok: false,
-            error: normalizeErrorMessage(error)
-          })
-        }
-      }
-
-      if (!targetFeature) {
-        const featureName = input.featureName?.trim() || branchName
-        ;({ state, feature: targetFeature } = createFeature(state, {
-          name: featureName,
-          workspaceIds: createdWorkspaceIds
-        }))
-      } else if (createdWorkspaceIds.length > 0) {
-        ;({ state, feature: targetFeature } = attachItemsToFeature(state, targetFeature.id, {
-          workspaceIds: createdWorkspaceIds
-        }))
-      }
-
-      await saveState(orca.storage, state)
-      const snapshot = await publishSnapshot({ refreshGit: true, stateOverride: state })
-      return { feature: targetFeature, results, snapshot }
+      snapshot.batchJobs = copyJobs()
+      lastPublished = ++publishSequence
+      latestSnapshot = snapshot
+      orca.panels.post('hub.updated', snapshot)
+      pump()
+      return { jobId, feature, results: results.map(r => ({ ...r })), snapshot }
     })
   )
 
   disposables.push(
     orca.panels.handle('focus.enter', async (input) => {
-      const current = await loadState(orca.storage)
-      const feature = current.features.find((f) => f.id === input.featureId)
-      if (!feature) {
-        throw workerError('invalid_params', `未找到需求: ${input.featureId}`)
-      }
+      const { nextState } = await writeState(async current => {
+        const feature = current.features.find((f) => f.id === input.featureId)
+        if (!feature) {
+          throw workerError('invalid_params', `未找到需求: ${input.featureId}`)
+        }
 
-      const [projects, wsRes] = await Promise.all([
-        fetchProjects(),
-        orca.host.call('workspace.list', { includeStatus: false })
-      ])
-      const wsMap = new Map((wsRes.workspaces ?? []).map((w) => [w.id, w]))
-      const projectMap = new Map(projects.map((p) => [p.id, p]))
+        const [projects, wsRes] = await Promise.all([
+          fetchProjects(),
+          orca.host.call('workspace.list', { includeStatus: false })
+        ])
+        const wsMap = new Map((wsRes.workspaces ?? []).map((w) => [w.id, w]))
+        const projectMap = new Map(projects.map((p) => [p.id, p]))
 
-      const targetProjectIds = new Set<string>()
-      const targetHosts = new Set<string>()
+        const targetProjectIds = new Set<string>()
+        const targetHosts = new Set<string>()
 
-      for (const wsId of feature.workspaceIds) {
-        const ws = wsMap.get(wsId)
-        if (!ws?.projectId) continue
-        const project = projectMap.get(ws.projectId)
-        if (!project || project.kind !== 'git') continue
-        targetProjectIds.add(project.id)
-        targetHosts.add(normalizeHostKey(project.hostId))
-      }
+        for (const wsId of feature.workspaceIds) {
+          const ws = wsMap.get(wsId)
+          if (!ws?.projectId) continue
+          const project = projectMap.get(ws.projectId)
+          if (!project || project.kind !== 'git') continue
+          targetProjectIds.add(project.id)
+          targetHosts.add(normalizeHostKey(project.hostId))
+        }
 
-      for (const ref of feature.branchRefs ?? []) {
-        const project = projectMap.get(ref.projectId)
-        if (!project || project.kind !== 'git') continue
-        targetProjectIds.add(project.id)
-        targetHosts.add(normalizeHostKey(project.hostId))
-      }
+        for (const ref of feature.branchRefs ?? []) {
+          const project = projectMap.get(ref.projectId)
+          if (!project || project.kind !== 'git') continue
+          targetProjectIds.add(project.id)
+          targetHosts.add(normalizeHostKey(project.hostId))
+        }
 
-      if (targetProjectIds.size === 0) {
-        throw workerError('action_failed', '该需求暂未关联任何 Git 仓库，无法开启专注模式')
-      }
+        if (targetProjectIds.size === 0) {
+          throw workerError('action_failed', '该需求暂未关联任何 Git 仓库，无法开启专注模式')
+        }
 
-      // Preserve the original pre-focus snapshot when switching between features.
-      const snapshotRecord: Record<string, FocusProjectSnapshot> = current.focus
-        ? { ...current.focus.snapshot }
-        : {}
+        // Preserve the original pre-focus snapshot when switching between features.
+        const snapshotRecord: Record<string, FocusProjectSnapshot> = current.focus
+          ? { ...current.focus.snapshot }
+          : {}
 
-      for (const project of projects) {
-        if (project.kind !== 'git') continue
-        if (!targetHosts.has(normalizeHostKey(project.hostId))) continue
-        if (!(project.id in snapshotRecord)) {
-          snapshotRecord[project.id] = {
-            hostId: project.hostId ?? null,
-            hidden: Boolean(project.hidden)
+        for (const project of projects) {
+          if (project.kind !== 'git') continue
+          if (!targetHosts.has(normalizeHostKey(project.hostId))) continue
+          if (!(project.id in snapshotRecord)) {
+            snapshotRecord[project.id] = {
+              hostId: project.hostId ?? null,
+              hidden: Boolean(project.hidden)
+            }
           }
         }
-      }
 
-      // If switching from another host that is no longer targeted, restore its original hidden state.
-      if (current.focus) {
-        for (const [projectId, entry] of Object.entries(snapshotRecord)) {
-          if (!targetHosts.has(normalizeHostKey(entry.hostId))) {
-            const params: { projectId: string; hostId?: string; hidden: boolean } = {
-              projectId,
-              hidden: entry.hidden
+        // If switching from another host that is no longer targeted, restore its original hidden state.
+        if (current.focus) {
+          for (const [projectId, entry] of Object.entries(snapshotRecord)) {
+            if (!targetHosts.has(normalizeHostKey(entry.hostId))) {
+              const params: { projectId: string; hostId?: string; hidden: boolean } = {
+                projectId,
+                hidden: entry.hidden
+              }
+              if (typeof entry.hostId === 'string' && entry.hostId.length > 0) {
+                params.hostId = entry.hostId
+              }
+              await orca.host.call('project.setHidden', params)
             }
-            if (typeof entry.hostId === 'string' && entry.hostId.length > 0) {
-              params.hostId = entry.hostId
-            }
-            await orca.host.call('project.setHidden', params)
           }
         }
-      }
 
-      // Hide unrelated git projects and unhide target git projects on matching hosts;
-      // NEVER touch kind === 'folder' projects.
-      for (const project of projects) {
-        if (project.kind !== 'git') continue
-        if (!targetHosts.has(normalizeHostKey(project.hostId))) continue
-        const desiredHidden = !targetProjectIds.has(project.id)
-        const params: { projectId: string; hostId?: string; hidden: boolean } = {
-          projectId: project.id,
-          hidden: desiredHidden
+        // Hide unrelated git projects and unhide target git projects on matching hosts;
+        // NEVER touch kind === 'folder' projects.
+        for (const project of projects) {
+          if (project.kind !== 'git') continue
+          if (!targetHosts.has(normalizeHostKey(project.hostId))) continue
+          const desiredHidden = !targetProjectIds.has(project.id)
+          const params: { projectId: string; hostId?: string; hidden: boolean } = {
+            projectId: project.id,
+            hidden: desiredHidden
+          }
+          if (project.hostId && project.hostId.length > 0) {
+            params.hostId = project.hostId
+          }
+          await orca.host.call('project.setHidden', params)
         }
-        if (project.hostId && project.hostId.length > 0) {
-          params.hostId = project.hostId
-        }
-        await orca.host.call('project.setHidden', params)
-      }
 
-      const nextState: FeatureHubStoredState = {
-        ...current,
-        focus: {
-          featureId: feature.id,
-          snapshot: snapshotRecord
+        const nextState: FeatureHubStoredState = {
+          ...current,
+          focus: {
+            featureId: feature.id,
+            snapshot: snapshotRecord
+          }
         }
-      }
-      await saveState(orca.storage, nextState)
+        await saveState(orca.storage, nextState)
+        return { nextState }
+      })
       const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
       return { focus: snapshot.focus, snapshot }
     })
@@ -1691,9 +1777,11 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   disposables.push(
     orca.panels.handle('focus.exit', async () => {
-      const current = await loadState(orca.storage)
-      const { state: nextState, restoredCount } = await exitFocusOnState(current)
-      await saveState(orca.storage, nextState)
+      const { nextState, restoredCount } = await writeState(async current => {
+        const { state: nextState, restoredCount } = await exitFocusOnState(current)
+        await saveState(orca.storage, nextState)
+        return { nextState, restoredCount }
+      })
       const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
       return { restoredCount, snapshot }
     })
@@ -1741,14 +1829,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   )
 
+  let botCache: { expires: number; bots: BotInfo[] } | null = null
+  disposables.push(orca.panels.handle('bot.list', async () => {
+    if (botCache && Date.now() < botCache.expires) return botCache.bots
+    const bots = await listBots().catch(() => [])
+    botCache = { expires: Date.now() + 5000, bots }
+    return bots
+  }))
+
   disposables.push(
     orca.panels.handle('feature.launchCrossAgent', async (input) => {
       const featureId = input.featureId?.trim()
-      const agent = input.agent?.trim()
+      const isBot = input.surface === 'bot'
+      const botName = input.botName?.trim()
+      const agent = input.agent?.trim() || (isBot ? botName : null)
       if (!featureId || !agent) {
         throw workerError('invalid_params', 'featureId 和 agent 均不能为空')
       }
-      const requestedSurface = normalizeSurfaceParam(input.surface)
+      const requestedSurface = isBot ? 'bot' : normalizeSurfaceParam(input.surface)
 
       const current = await loadState(orca.storage)
       const feature = current.features.find((f) => f.id === featureId)
@@ -1770,14 +1868,6 @@ export default function activate(orca: OrcaWorkerApi): void {
         fallbackTargets[0]?.workspaceId ??
         null
 
-      if (!targetWorkspaceId) {
-        throw workerError('invalid_params', '该需求下暂无可用的宿主工作区，请先关联或检出至少一个仓库')
-      }
-      const targetWs = wsById.get(targetWorkspaceId)
-      if (!targetWs) {
-        throw workerError('invalid_params', `目标宿主工作区不存在或已离线: ${targetWorkspaceId}`)
-      }
-
       const summary = await collectFeatureContext(feature, targets, {
         includeGit,
         includeConversations,
@@ -1791,7 +1881,53 @@ export default function activate(orca: OrcaWorkerApi): void {
         includeConversations,
         maxInlineChars
       })
-      const contextFilePath = await writeCrossRepoContextFile(feature.id, initialBuilt.fullMarkdown)
+      const contextFilePath = await writeCrossRepoContextFile(
+        isBot ? `${feature.id}-${Date.now()}-${Math.random().toString(36).slice(2)}` : feature.id,
+        initialBuilt.fullMarkdown
+      )
+      async function bind(crossAgent: FeatureCrossAgent) {
+        return writeState(async latest => {
+          const updated = setFeatureCrossAgent(latest, featureId, crossAgent)
+          await saveState(orca.storage, updated.state)
+          return updated
+        })
+      }
+      if (requestedSurface === 'bot') {
+        if (!botName) throw workerError('invalid_params', '请选择 Bot')
+        if (!contextFilePath) throw workerError('action_failed', '无法写入 Bot 上下文文件')
+        const launchedAt = Date.now()
+        await botCommand([
+          'orchestration', 'send', '--from', 'plugin:feature-hub', '--to', `bot:${botName}`,
+          '--chat', 'new', '--type', 'handoff', '--subject', feature.name, '--body-file', contextFilePath
+        ], 10000)
+        const chatId = await findBotChat(botName, feature.name, launchedAt)
+        const crossAgent: FeatureCrossAgent = {
+          surface: 'bot', botName, chatId, agent, launchedAt, contextFilePath,
+          workspaceId: targetWorkspaceId ?? '', hostWorkspaceName: botName, terminalId: null
+        }
+        const updated = await bind(crossAgent)
+        let message = `已交给 Bot · ${botName}，暂未找到新会话，请勿重复发送`
+        if (chatId) {
+          try {
+            await openBotChat(botName, chatId)
+            message = `已切换到 Bot · ${botName} 的需求会话`
+          } catch {
+            message = `已交给 Bot · ${botName}，打开失败，请点击「切回跨仓会话」重试`
+          }
+        }
+        return {
+          feature: updated.feature, crossAgent, contextFilePath, fellBackToTerminal: false,
+          message, snapshot: await publishSnapshot()
+        }
+      }
+      if (!targetWorkspaceId) {
+        throw workerError('invalid_params', '该需求下暂无可用的宿主工作区，请先关联或检出至少一个仓库')
+      }
+      const targetWs = wsById.get(targetWorkspaceId)
+      if (!targetWs) {
+        throw workerError('invalid_params', `目标宿主工作区不存在或已离线: ${targetWorkspaceId}`)
+      }
+
       const finalBuilt = buildCrossRepoPrompt(summary, {
         userPrompt,
         contextFilePath,
@@ -1830,12 +1966,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         sessionId: launched.sessionId
       }
 
-      const { state: nextState, feature: updatedFeature } = setFeatureCrossAgent(
-        current,
-        feature.id,
-        crossAgent
-      )
-      await saveState(orca.storage, nextState)
+      const { state: nextState, feature: updatedFeature } = await bind(crossAgent)
 
       const surfaceLabel = launched.surface === 'chat' ? '聊天 (Chat)' : 'CLI (终端)'
       const message = launched.fellBackToTerminal
@@ -1870,6 +2001,15 @@ export default function activate(orca: OrcaWorkerApi): void {
         throw workerError('action_failed', '该需求尚未绑定跨仓智能体会话')
       }
 
+      if (crossAgent.surface === 'bot') {
+        const { botName, chatId } = crossAgent
+        if (!botName || !chatId) throw workerError('action_failed', '缺少 Bot 会话 ID，请从 Bot 会话列表打开')
+        await openBotChat(botName, chatId)
+        return {
+          ok: true, focusedTerminal: false, fellBackToWorkspace: false,
+          message: `已切回 Bot · ${botName} 的需求会话`
+        }
+      }
       if (crossAgent.surface === 'chat' || !crossAgent.terminalId) {
         await orca.host.call('workspace.open', { workspaceId: crossAgent.workspaceId })
         return {
@@ -1914,15 +2054,17 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!featureId) {
         throw workerError('invalid_params', 'featureId 不能为空')
       }
-      const current = await loadState(orca.storage)
-      let nextState: FeatureHubStoredState
-      let feature: FeatureGroup
-      try {
-        ;({ state: nextState, feature } = setFeatureCrossAgent(current, featureId, null))
-      } catch (error) {
-        throw workerError('invalid_params', normalizeErrorMessage(error))
-      }
-      await saveState(orca.storage, nextState)
+      const { nextState, feature } = await writeState(async current => {
+        let nextState: FeatureHubStoredState
+        let feature: FeatureGroup
+        try {
+          ;({ state: nextState, feature } = setFeatureCrossAgent(current, featureId, null))
+        } catch (error) {
+          throw workerError('invalid_params', normalizeErrorMessage(error))
+        }
+        await saveState(orca.storage, nextState)
+        return { nextState, feature }
+      })
       const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
       return { feature, snapshot }
     })
@@ -1960,25 +2102,27 @@ export default function activate(orca: OrcaWorkerApi): void {
         gitCache.delete(id)
       }
       branchCache.clear()
-      const current = await loadState(orca.storage)
-      const { state: nextState, changed } = removeWorkspaceFromAllFeatures(current, idsToRemove)
-      if (changed) {
-        await saveState(orca.storage, nextState)
-      }
+      await writeState(async current => {
+        const { state: nextState, changed } = removeWorkspaceFromAllFeatures(current, idsToRemove)
+        if (changed) {
+          await saveState(orca.storage, nextState)
+        }
+      })
       await handleEventRefresh(false)
     })
   )
 
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined
+  function scheduleRefresh(): void {
+    clearTimeout(refreshTimer)
+    refreshTimer = setTimeout(() => {
+      void handleEventRefresh(false).catch(error => orca.log(normalizeErrorMessage(error)))
+    }, 300)
+  }
   disposables.push(
-    orca.events.on('workspace.changed', async () => {
-      await handleEventRefresh(false)
-    })
-  )
-
-  disposables.push(
-    orca.events.on('agent.status.changed', async () => {
-      await handleEventRefresh(false)
-    })
+    orca.events.on('workspace.changed', scheduleRefresh),
+    orca.events.on('agent.status.changed', scheduleRefresh),
+    { dispose: () => clearTimeout(refreshTimer) }
   )
 
   // Sync status bar once on worker startup: hide when unfocused, or restore badge if focus was persisted.

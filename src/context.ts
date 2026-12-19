@@ -983,6 +983,12 @@ export function buildCrossRepoPrompt(
         `- **分支**：\`${target.branch}\`${git?.baseRef ? `（基线：\`${git.baseRef}\`）` : ''}`
       ]
 
+      if (target.checkedOut) {
+        lines.push(`- **workspaceId**：\`${target.workspaceId}\`，请直接复用该 Worktree（\`--worktree\`），不要重复建新分支。`)
+      } else {
+        lines.push('- 主目录当前可能在其他分支，请勿直接读写主目录文件，如需查看请用 \`git show <branch>:<path>\` 或先建独立 Worktree。')
+      }
+
       if (includeGit && git) {
         if (git.error) {
           lines.push(`- **Git 状态**：${git.error}`)

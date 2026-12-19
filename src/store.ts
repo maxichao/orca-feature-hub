@@ -1,7 +1,7 @@
 // Persistent state schema, feature CRUD helpers, and unified branch auto-grouping logic.
 import type { JsonValue, StorageApi } from 'orca/host'
 import type {
-  AgentSurface,
+  CrossSurface,
   AutoGroupBranchRef,
   AutoGroupCandidate,
   AutoGroupWorkspaceRef,
@@ -134,7 +134,7 @@ function normalizeCrossAgent(raw: unknown): FeatureCrossAgent | null {
   if (!isRecord(raw)) return null
   const workspaceId = typeof raw.workspaceId === 'string' && raw.workspaceId.trim() ? raw.workspaceId.trim() : null
   const agent = typeof raw.agent === 'string' && raw.agent.trim() ? raw.agent.trim() : null
-  if (!workspaceId || !agent) return null
+  if ((!workspaceId && raw.surface !== 'bot') || !agent) return null
   const terminalId =
     typeof raw.terminalId === 'string' && raw.terminalId.trim() ? raw.terminalId.trim() : null
   const launchedAt =
@@ -142,17 +142,21 @@ function normalizeCrossAgent(raw: unknown): FeatureCrossAgent | null {
   const hostWorkspaceName =
     typeof raw.hostWorkspaceName === 'string' && raw.hostWorkspaceName.trim()
       ? raw.hostWorkspaceName.trim()
-      : workspaceId
+      : workspaceId ?? agent
   const contextFilePath =
     typeof raw.contextFilePath === 'string' && raw.contextFilePath.trim()
       ? raw.contextFilePath.trim()
       : null
-  const surface: AgentSurface =
-    raw.surface === 'chat' || raw.surface === 'terminal' ? raw.surface : 'terminal'
+  const surface: CrossSurface =
+    raw.surface === 'bot' || raw.surface === 'chat' || raw.surface === 'terminal' ? raw.surface : 'terminal'
   const sessionId =
     typeof raw.sessionId === 'string' && raw.sessionId.trim() ? raw.sessionId.trim() : null
   return {
-    workspaceId,
+    workspaceId: workspaceId ?? '',
+    ...(surface === 'bot' ? {
+      botName: typeof raw.botName === 'string' ? raw.botName.trim() : null,
+      chatId: typeof raw.chatId === 'string' ? raw.chatId.trim() : null
+    } : {}),
     terminalId,
     agent,
     launchedAt,

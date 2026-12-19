@@ -366,6 +366,13 @@ describe('panel UI', () => {
       projectIds: ['p-order', 'p-web']
     })
     assert.ok(view.find({ text: /成功 1，失败 1/ }))
+    await view.post('hub.updated', {
+      ...snap, batchJobs: [{
+        jobId: 'job', featureId: 'feat-1', branchName: 'topic',
+        results: [{ projectId: 'p-order', projectName: 'order-service', status: 'creating', ok: false }]
+      }]
+    })
+    assert.ok(view.find({ text: /order-service · 创建中/ }))
     assert.ok(view.find({ text: /git worktree failed/ }))
 
     assert.deepEqual(view.errors, [])
@@ -557,6 +564,9 @@ describe('panel UI', () => {
     const host = mockHost({
       requests: {
         'hub.snapshot': () => snap,
+        'bot.list': () => ['QA', 'PM'].map(name => ({
+          id: name, name, paused: false, agent: 'codex', specialty: null
+        })),
         'feature.previewContext': (input) => {
           previewInputs.push(input)
           const includeGit = input.includeGit ?? true
@@ -588,8 +598,9 @@ describe('panel UI', () => {
         },
         'feature.launchCrossAgent': (input) => {
           launchInputs.push(input)
-          const surface = input.surface === 'terminal' ? 'terminal' : 'chat'
+          const surface = input.surface ?? 'chat'
           const crossAgent = {
+            ...(input.botName ? { botName: input.botName } : {}),
             workspaceId: input.targetWorkspaceId || 'ws-order',
             terminalId: surface === 'terminal' ? 'term-cross-1' : null,
             sessionId: surface === 'chat' ? 'sess-cross-1' : null,
@@ -718,6 +729,11 @@ describe('panel UI', () => {
     await view.press({ label: '解绑跨仓会话 订单支付改造' })
     assert.deepEqual(clearInputs, [{ featureId: 'feat-1' }])
     assert.equal(view.find({ text: '切回跨仓会话' }), null)
+    await view.press({ text: '跨仓智能体' })
+    await view.select({ label: '启动方式' }, 'bot')
+    assert.equal(view.valueOf({ label: '交给 Bot' }), 'PM')
+    await view.press({ type: 'Button', text: '交给 Bot' })
+    assert.ok(view.find({ text: 'Bot · PM' }))
 
     assert.deepEqual(view.errors, [])
     assert.deepEqual(view.warnings, [])

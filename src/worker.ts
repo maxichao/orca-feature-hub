@@ -1213,11 +1213,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function inspectRemoval(state: FeatureHubStoredState, id: string) {
     const feature = state.features.find(item => item.id === id)
     if (!feature) throw new Error('需求已不存在')
-    const [listing, projects, status, inventory, context] = await Promise.all([
+    const [listing, projects, status, inventory, activity, context] = await Promise.all([
       orca.host.call('workspace.list', { includeStatus: true }),
       fetchProjects(),
       removalCommand(['status']),
       removalCommand(['worktree', 'list', '--limit', '1000']),
+      removalCommand(['worktree', 'ps', '--limit', '1000']).catch(() => null),
       orca.host.call('workspace.readContext')
     ])
     const runtime = status.runtime
@@ -1251,11 +1252,35 @@ export default function activate(orca: OrcaWorkerApi): void {
             main.isMainWorktree === true && main.path === project.path)) {
         throw new Error('无法核实工作树实例或主库：' + ws.path)
       }
-      if (creating.has(JSON.stringify([project.id, branch])) ||
-          context?.workspaceId === ws.id || context?.workspaceId === row.id ||
-          context?.workspaceId === row.identity.key ||
-          ws.status?.state !== 'inactive' || ws.status.terminalCount !== 0) {
-        throw new Error('工作树正在使用或状态未知：' + ws.path)
+      if (creating.has(JSON.stringify([project.id, branch]))) {
+        throw new Error('正在创建工作树，请等待创建完成后重试：' + ws.path)
+      }
+      const identity = row.identity.key
+      const reports = activity?.truncated === false && Array.isArray(activity.worktrees)
+        ? activity.worktrees.filter(isRecord).filter(item =>
+            item.path === ws.path && item.hostId === ws.hostId &&
+            isRecord(item.identity) && item.identity.key === identity)
+        : []
+      const report = reports.length === 1 ? reports[0] : null
+      const status = ws.status
+      if (status?.state === 'working' || status?.state === 'permission' ||
+          report?.status === 'working' || report?.status === 'permission') {
+        throw new Error('智能体正在执行任务或等待授权，请先处理任务再重试：' + ws.path)
+      }
+      // A live PTY can show a prompt while background jobs are still running.
+      const live = report?.liveTerminalCount
+      if (typeof live === 'number' && live > 0) {
+        throw new Error(ws.path + ' 有 ' + live + ' 个在线终端，无法确认是否有任务运行。请先检查任务，确认安全后关闭对应终端再重试。')
+      }
+      if (context?.workspaceId === ws.id || context?.workspaceId === row.id ||
+          context?.workspaceId === identity || report?.isActive === true) {
+        throw new Error('请先切换到其他工作区再重试：' + ws.path)
+      }
+      if (!report || report.isActive !== false || live !== 0 || report.hasAttachedPty !== false ||
+          report.unverifiableTerminalCount !== 0 || report.terminalVerdict !== 'none' ||
+          !Array.isArray(report.agents) || report.agents.length > 0 ||
+          report.status !== 'inactive' || status?.state !== 'inactive' || status.terminalCount !== 0) {
+        throw new Error(ws.path + ' 无法确认工作树空闲。请检查智能体和终端，确认安全后关闭对应终端，刷新再重试。')
       }
       if (state.features.some(other => other.id !== id && (
         other.workspaceIds.includes(ws.id) || other.crossAgent?.workspaceId === ws.id ||

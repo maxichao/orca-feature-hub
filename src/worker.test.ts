@@ -654,11 +654,21 @@ describe('worker integration', () => {
     })
     const worker = await mountWorker(main, { host })
     const calls: string[] = []
+    let activity: Record<string, unknown> = {}
     let generation = 1
     let fail = true
     const ok = (result: unknown) => JSON.stringify({ ok: true, result })
     setOrcaCliExecutor(async args => {
       if (args[0] === 'status') return ok({ runtime: { capabilities: ['worktree.remove-branch-policy.v1'] } })
+      if (args[1] === 'ps') return ok({
+        truncated: false,
+        worktrees: workspaces.map(ws => ({
+          path: ws.path, hostId: ws.hostId, identity: { key: 'wt2:local:' + ws.id + generation },
+          isActive: false, status: 'inactive', agents: [], terminalVerdict: 'none',
+          liveTerminalCount: 0, hasAttachedPty: false, unverifiableTerminalCount: 0,
+          ...activity
+        }))
+      })
       if (args[1] === 'list') return ok({ worktrees: [
         ...projects.map(p => ({ ...p, repoId: p.id, isMainWorktree: true })),
         ...workspaces.map(ws => ({
@@ -676,10 +686,27 @@ describe('worker integration', () => {
       const id = feature.id
       const prepare = () => worker.request('feature.prepareRemoval', { id, workspaceIds })
       const remove = (removalToken: string) => worker.request('feature.delete', { id, removalToken })
-      await assert.rejects(prepare)
+      await assert.rejects(prepare, /正在执行任务或等待授权/)
+      workspaces[0].status!.state = 'active'
+      activity = {
+        status: 'active', liveTerminalCount: 1, hasAttachedPty: true,
+        terminalVerdict: 'live', preview: '~/repo $ ', lastOutputAt: 1
+      }
+      await assert.rejects(prepare, /order-sync 有 1 个在线终端.*关闭对应终端/)
       for (const ws of workspaces) {
         ws.status = { state: 'inactive', terminalCount: 0, unread: false, lastActivityAt: null }
       }
+      await assert.rejects(prepare, /在线终端/)
+      activity = { unverifiableTerminalCount: 1 }
+      await assert.rejects(prepare, /无法确认工作树空闲/)
+      activity = { agents: [{ state: 'working' }], status: 'working' }
+      await assert.rejects(prepare, /正在执行任务/)
+      activity = {}
+      const beforeActivity = await prepare()
+      activity = { hasAttachedPty: true }
+      assert.ok((await remove(beforeActivity.token)).failure?.includes('无法确认工作树空闲'))
+      assert.deepEqual(calls, [])
+      activity = {}
       const original = workspaces[0].path
       workspaces[0].path = projects[0].path
       await assert.rejects(prepare)

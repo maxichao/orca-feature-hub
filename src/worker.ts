@@ -564,6 +564,23 @@ function normalizeBranchName(branch: string | null | undefined): string | null {
   return cleaned.length > 0 ? cleaned : null
 }
 
+function describeBranchResult(result: Record<string, unknown>): string {
+  const { branchDeleted, branchDeleteOutcome } = result
+  if (branchDeleted === true && (branchDeleteOutcome === 'deleted' || branchDeleteOutcome === undefined)) {
+    return '已删除'
+  }
+  if (branchDeleted === false) {
+    switch (branchDeleteOutcome) {
+      case 'skipped': return '已保留（Orca 跳过删除）'
+      case 'checked-out': return '已保留（仍被检出）'
+      case 'preserved': return '已保留'
+      case 'not-found': return '未找到本地分支'
+      case 'detached': return '分支状态未知（HEAD 已分离）'
+    }
+  }
+  return '分支状态未知，请核实本地分支'
+}
+
 function normalizeErrorMessage(error: unknown): string {
   if (error instanceof Error) {
     return error.message
@@ -1286,7 +1303,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         other.workspaceIds.includes(ws.id) || other.crossAgent?.workspaceId === ws.id ||
         other.branchRefs.some(ref => ref.projectId === project.id && ref.branch === branch)
       ))) throw new Error('其他需求也关联了工作树：' + ws.path)
-      targets.push({ workspaceId, projectId: project.id, path: ws.path, branch, identity: row.identity.key })
+      targets.push({ workspaceId, projectId: project.id, projectName: project.name, path: ws.path, branch, identity: row.identity.key })
     }
     return targets
   }
@@ -1303,7 +1320,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       const token = globalThis.crypto.randomUUID()
       pendingRemoval = { id: input.id, token, targets, expires: Date.now() + 120000 }
-      return { token, targets: targets.map(t => t.path + ' · ' + t.branch) }
+      return { token, targets: targets.map(t => t.projectName + ' · ' + t.branch + ' · ' + t.path) }
     }))
   )
 
@@ -1359,11 +1376,12 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   disposables.push(
     orca.panels.handle('feature.delete', async (input) => {
+      const branchResults: string[] = []
       let failure: string | undefined
       const { nextState, deleted } = await writeState(async current => {
         const plan = pendingRemoval
         pendingRemoval = null
-        if (input.removalToken !== undefined) {
+        if (input.removalToken !== undefined || input.deleteBranches === true) {
           let removed = 0
           let attemptedPath = ''
           try {
@@ -1376,10 +1394,14 @@ export default function activate(orca: OrcaWorkerApi): void {
                 throw new Error('工作树身份或关联已变化，请重新确认')
               }
               attemptedPath = target.path
-              const result = await removalCommand(['worktree', 'rm', '--worktree', 'identity:' + target.identity])
-              if (result.removing || result.branchDeleted !== false) {
-                throw new Error('Orca 尚未确认移除并保留分支，请刷新核实')
+              if (Date.now() > plan.expires) throw new Error('确认已过期，请重新确认')
+              const args = ['worktree', 'rm', '--worktree', 'identity:' + target.identity]
+              if (input.deleteBranches === true) args.push('--delete-branch')
+              const result = await removalCommand(args)
+              if (result.removing || result.removed === false) {
+                throw new Error('Orca 尚未确认移除工作树，请刷新核实')
               }
+              branchResults.push(target.projectName + ' · ' + target.branch + '：' + describeBranchResult(result))
               removed++
               current = detachWorkspaceFromFeature(current, input.id, target.workspaceId).state
               await saveState(orca.storage, current)
@@ -1401,7 +1423,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return { nextState, deleted }
       })
       const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
-      return failure === undefined ? { deleted, snapshot } : { deleted, snapshot, failure }
+      return { deleted, snapshot, branchResults, ...(failure === undefined ? {} : { failure }) }
     })
   )
 

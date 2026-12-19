@@ -108,7 +108,7 @@ const searchAtom = atom<string>('hub.search', '')
 const tabAtom = atom<'active' | 'archived'>('hub.tab', 'active', { persist: 'plugin' })
 const activeViewAtom = atom<ActiveView>('hub.activeView', { kind: 'none' }, { persist: 'plugin' })
 const feedbackAtom = atom<FeedbackState>('hub.feedback', null)
-const removalAtom = atom<{ token: string; targets: string[] } | null>('hub.removal', null)
+const removalAtom = atom<{ token: string; targets: string[]; deleteBranches?: boolean } | null>('hub.removal', null)
 const confirmDeleteAtom = atom<string | null>('hub.confirmDelete', null)
 
 // Form atoms
@@ -846,15 +846,18 @@ async function handleDeleteFeature(featureId: string): Promise<void> {
   const removal = read(removalAtom)
   const res = await runAction(() => plugin.request('feature.delete', {
     id: featureId,
-    ...(removal ? { removalToken: removal.token } : {})
+    ...(removal ? { removalToken: removal.token } : {}),
+    ...(removal?.deleteBranches ? { deleteBranches: true } : {})
   }))
   set(removalAtom, null)
   set(confirmDeleteAtom, null)
   if (res) {
     set(snapshotAtom, res.snapshot)
-    set(feedbackAtom, res.failure
-      ? { tone: 'danger', title: res.failure }
-      : { tone: 'neutral', title: removal ? '已删除需求及关联 Worktree，已保留 Git 分支' : '已删除需求' })
+    set(feedbackAtom, {
+      tone: res.failure ? 'danger' : 'neutral',
+      title: res.failure ?? (removal ? '已删除需求及关联 Worktree' : '已删除需求'),
+      details: res.branchResults ?? []
+    })
   }
 }
 
@@ -2139,10 +2142,10 @@ function renderFeatureCard(
 
         {confirmingDelete && (linked.length > 0 || removal) ? (
           jsx(Checkbox, {
-            label: '一并删除关联 Worktree（保留 Git 分支）',
+            label: '一并删除关联 Worktree',
             description: [
               '仅限直接关联的工作树（' + (removal?.targets.length ?? linked.length) + '）',
-              ...(removal?.targets ?? linked.map(ws => ws.path + ' · ' + ws.branch))
+              ...(removal?.targets ?? linked.map(ws => ws.projectName + ' · ' + ws.branch + ' · ' + ws.path))
             ].join('\n'),
             checked: Boolean(removal),
             disabled: busy,
@@ -2157,6 +2160,13 @@ function renderFeatureCard(
             }
           } satisfies CheckboxProps)
         ) : null}
+        {removal ? jsx(Checkbox, {
+          label: '同时删除对应的本地分支',
+          description: '仅删除 Orca 能确认已合并的本地分支，其他分支保留。',
+          checked: removal.deleteBranches === true,
+          disabled: busy,
+          onChange: checked => set(removalAtom, { ...removal, deleteBranches: checked })
+        } satisfies CheckboxProps) : null}
         {confirmingDelete ? (
           <Row gap="xs" wrap>
             <Button

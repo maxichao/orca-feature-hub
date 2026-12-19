@@ -656,6 +656,7 @@ describe('worker integration', () => {
     const calls: string[] = []
     let activity: Record<string, unknown> = {}
     let generation = 1
+    let deleteBranches = false
     let fail = true
     const ok = (result: unknown) => JSON.stringify({ ok: true, result })
     setOrcaCliExecutor(async args => {
@@ -676,10 +677,16 @@ describe('worker integration', () => {
           identity: { key: 'wt2:local:' + ws.id + generation, executionHostId: 'local' }
         }))
       ] })
-      assert.deepEqual(args, ['worktree', 'rm', '--worktree', args[3], '--environment', 'local', '--json'])
+      assert.deepEqual(args, ['worktree', 'rm', '--worktree', args[3],
+        ...(deleteBranches ? ['--delete-branch'] : []), '--environment', 'local', '--json'])
       calls.push(args[3])
       if (fail && calls.length === 2) throw new Error('dirty')
-      return ok({ branchDeleted: false })
+      if (deleteBranches) {
+        return args[3].includes('order-sync')
+          ? ok({ branchDeleted: true, branchDeleteOutcome: 'deleted' })
+          : ok({ branchDeleted: false, branchDeleteOutcome: 'skipped' })
+      }
+      return ok(fail ? { branchDeleted: false, branchDeleteOutcome: 'preserved' } : {})
     })
     try {
       const { feature } = await worker.request('feature.create', { name: '清理', workspaceIds })
@@ -723,6 +730,7 @@ describe('worker integration', () => {
       const partial = await remove(plan.token)
       assert.deepEqual(partial, JSON.parse(JSON.stringify(partial)))
       assert.ok(partial.failure?.includes('dirty'))
+      assert.ok(partial.branchResults?.[0].includes('已保留'))
       assert.deepEqual(partial.snapshot.features[0].workspaceIds, [workspaceIds[1]])
       await worker.emit('workspace.removed', {
         workspaceId: workspaceIds[0], kind: 'worktree', path: original
@@ -735,6 +743,34 @@ describe('worker integration', () => {
       assert.deepEqual(completed, JSON.parse(JSON.stringify(completed)))
       assert.equal(completed.deleted, true)
       assert.equal(calls.length, 3)
+      assert.ok(completed.branchResults?.[0].includes('状态未知'))
+
+      const next = await worker.request('feature.create', { name: '合并验证', workspaceIds })
+      const nextId = next.feature.id
+      const planBranches = () => worker.request('feature.prepareRemoval', { id: nextId, workspaceIds })
+      const removeBranches = (removalToken: string) =>
+        worker.request('feature.delete', { id: nextId, removalToken, deleteBranches: true })
+      deleteBranches = true
+      const switched = await planBranches()
+      const originalBranch = workspaces[1].branch
+      workspaces[1].branch = 'feature/different'
+      assert.equal((await removeBranches(switched.token)).deleted, false)
+      workspaces[1].branch = originalBranch
+      const expired = await planBranches()
+      const confirmed = await planBranches()
+      assert.ok(confirmed.targets[1].includes('payment-service · feature/order-sync'))
+      assert.equal((await removeBranches(expired.token)).deleted, false)
+      assert.equal(calls.length, 3)
+      const current = await planBranches()
+      const mixed = await removeBranches(current.token)
+      assert.deepEqual(mixed, JSON.parse(JSON.stringify(mixed)))
+      assert.equal(mixed.deleted, true)
+      assert.deepEqual(mixed.branchResults, [
+        'order-service · feature_alice_order-sync：已删除',
+        'payment-service · feature/order-sync：已保留（Orca 跳过删除）'
+      ])
+      assert.equal((await removeBranches(current.token)).deleted, false)
+      assert.equal(calls.length, 5)
     } finally {
       setOrcaCliExecutor(null)
       await worker.deactivate()

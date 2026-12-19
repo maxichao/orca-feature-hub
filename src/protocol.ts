@@ -294,8 +294,8 @@ declare module 'orca' {
       output: { token: string; targets: string[] }
     }
     'feature.delete': {
-      input: { id: string; removalToken?: string }
-      output: { deleted: boolean; snapshot: DashboardSnapshot; failure?: string }
+      input: { id: string; removalToken?: string; deleteBranches?: boolean }
+      output: { deleted: boolean; snapshot: DashboardSnapshot; failure?: string; branchResults?: string[] }
     }
     'feature.attachWorkspaces': {
       input: {

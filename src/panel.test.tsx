@@ -491,10 +491,13 @@ describe('panel UI', () => {
     })
     const view = await mount(panel, { host })
     const open = { label: '删除需求 订单支付改造' }
-    const option = { label: '一并删除关联 Worktree（保留 Git 分支）' }
+    const option = { label: '一并删除关联 Worktree' }
+    const branches = { label: '同时删除对应的本地分支' }
     await view.press(open)
     assert.ok(view.find({ text: /order-wt/ }))
+    assert.equal(view.find(branches), null)
     await view.toggle(option)
+    await view.toggle(branches)
     await view.press({ text: '取消' })
     assert.deepEqual(requests, [])
     await view.press(open)
@@ -502,7 +505,23 @@ describe('panel UI', () => {
     await view.press(open)
     await view.toggle(option)
     await view.press({ text: '确认删除' })
-    assert.deepEqual(requests, [{ id: 'feat-1' }, { id: 'feat-1', removalToken: 'confirmed' }])
+    await view.press(open)
+    await view.toggle(option)
+    await view.toggle(branches)
+    await view.toggle(option)
+    assert.equal(view.find(branches), null)
+    await view.toggle(option)
+    await view.press({ text: '确认删除' })
+    await view.press(open)
+    await view.toggle(option)
+    await view.toggle(branches)
+    await view.press({ text: '确认删除' })
+    assert.deepEqual(requests, [
+      { id: 'feat-1' },
+      { id: 'feat-1', removalToken: 'confirmed' },
+      { id: 'feat-1', removalToken: 'confirmed' },
+      { id: 'feat-1', removalToken: 'confirmed', deleteBranches: true }
+    ])
     assert.deepEqual(view.errors, [])
     await view.unmount()
   })

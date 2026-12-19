@@ -4,7 +4,7 @@
 
 ![Feature Hub：多仓分支汇合成一个需求](assets/cover.png)
 
-面向多仓库微服务开发场景的 Orca 右侧栏插件（当前版本 `v0.2.4`）：按 **需求（Feature）** 维度聚合跨仓 Git Worktree 与本地特性分支，提供自动归组、Git 与智能体实时状态监控、**跨仓智能体（支持聊天 Chat / CLI 终端双启动方式、跨仓上下文汇总与一键切回会话）**、一键跳转 / 安全切分支 / 建独立 Worktree、跨仓批量建分支，以及隐藏无关仓库的左侧栏专注模式。
+面向多仓库微服务开发场景的 Orca 右侧栏插件（当前版本 `v0.2.5`）：按 **需求（Feature）** 维度聚合跨仓 Git Worktree 与本地特性分支，提供自动归组、Git 与智能体实时状态监控、**跨仓 Bot 编排交接（默认 PM Bot、独立需求对话与一键精准切回）**、单仓 Chat / CLI 双模式拉起、一键跳转 / 安全切分支 / 建独立 Worktree、后台并发跨仓批量建分支，以及隐藏无关仓库的左侧栏专注模式。
 
 例如，一个“统一结账”需求同时修改 `checkout-web`、`order-service` 和 `payment-api`：用相同的 `feature/unified-checkout` 分支串起三个仓库，集中查看每仓状态，按需将跨仓上下文交给所选智能体。插件不会替你完成代码合并。
 
@@ -64,7 +64,7 @@ orca plugin install maxichao/orca-feature-hub
 指定某个版本标签或分支（可选）：
 
 ```sh
-orca plugin install maxichao/orca-feature-hub@v0.2.4
+orca plugin install maxichao/orca-feature-hub@v0.2.5
 ```
 
 ### 2. 从私有 GitHub 仓库安装
@@ -169,6 +169,7 @@ orca plugin check . --json
 
 ## 版本说明
 
+- `0.2.5`：跨仓交接精简为纯 Bot 编排（默认自动选 `PM`，`--from FH` 短前缀标题，`bot chats open --focus` 精准切回，保留单仓 Chat/CLI）；批量建分支改为后台有界并发 + 实时进度 + 幂等防重（彻底解决 30s RPC 超时与重复建 `-2`）；增加事件刷新防抖与 Storage 串行写队列；保持 6 项权限不变。
 - `0.2.4`：MIT 开源材料、双语说明、原创图标/封面和脱敏真实组件展示；保留 `0.2.3` 功能、最低版本及六项权限，运行时逻辑未变。
 - `0.2.3`：规范化 Chat 启动的 CLI Worktree selector，并提供路径回退（`d709fb6`）。
 - `0.2.2`：Windows Orca CLI 路径与环境修复，卡片表单就地展开。

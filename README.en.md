@@ -4,7 +4,7 @@
 
 ![Teal repository branches converge into one feature](assets/cover.png)
 
-Feature Hub is an Orca sidebar plugin for work spanning several Git repositories. Version `0.2.4` groups worktrees and local branches by feature, shows Git and agent status, creates worktrees in batches, and hands cross-repository context to an agent you select using Chat or CLI. Focus mode temporarily hides unrelated Git projects and restores their previous visibility when you exit.
+Feature Hub is an Orca sidebar plugin for work spanning several Git repositories. Version `0.2.5` groups worktrees and local branches by feature, shows Git and agent status, creates worktrees in background batches with deduplication, and hands cross-repository context directly to an Orca Bot (such as `PM`) in a dedicated chat while keeping per-repo Chat/CLI launches. Focus mode temporarily hides unrelated Git projects and restores their previous visibility when you exit.
 
 For example, a fictional **Unified checkout** feature touches `checkout-web`, `order-service` and `payment-api`. Their `feature/unified-checkout` branches appear together, so you can follow progress and ask one selected agent to analyze their shared context. Merging code remains your responsibility.
 
@@ -15,7 +15,7 @@ Requires **Orca >= 1.4.300**, local Git and readable repository paths. Windows a
 ```sh
 orca plugin install maxichao/orca-feature-hub
 # Optional: pin a published version
-orca plugin install maxichao/orca-feature-hub@v0.2.4
+orca plugin install maxichao/orca-feature-hub@v0.2.5
 ```
 
 Code plugins require consent. The initial command returns `approval_required` (exit 3), the source, requested access and a content fingerprint; it does not install the plugin without approval. Read the access and data-flow sections below. If you agree, use the fingerprint returned for that exact command:
@@ -108,6 +108,7 @@ orca plugin check . --json
 
 There is no build step: Orca loads TypeScript/TSX directly. Test and check execute trusted code locally, outside a sandbox. Check validates the manifest and renders scenarios; it is not a complete TypeScript type check.
 
+- **0.2.5:** Simplify cross-repository handoffs to dedicated Orca Bot chats (defaulting to `PM`, compact `FH:` chat title prefix, exact `bot chats open --focus` refocus, keeping per-repo Chat/CLI), move batch worktree creation to bounded background jobs with progress & deduplication (avoiding 30s RPC timeouts), add event debouncing and serialized storage writes, keeping all 6 capabilities unchanged.
 - **0.2.4:** MIT license, bilingual documentation, original icon/cover and fictional real-component showcase. Runtime logic, minimum Orca version and permissions remain those of 0.2.3.
 - **0.2.3:** Normalize CLI worktree selectors for Chat launches with path fallback (`d709fb6`).
 - **0.2.2:** Windows Orca CLI path/environment fixes and inline card forms.

@@ -38,7 +38,6 @@ import type {
   BotInfo,
   AutoGroupCandidate,
   BatchCreateRepoResult,
-  CrossAgentTargetOption,
   DashboardSnapshot,
   FeatureBranchRef,
   FeatureContextPreview,
@@ -125,8 +124,8 @@ const formSelectedWorkspacesAtom = atom<string[]>('form.selectedWorkspaces', [])
 const formSelectedBranchRefsAtom = atom<string[]>('form.selectedBranchRefs', [])
 
 const formAgentAtom = atom<string>('form.agent', 'antigravity', { persist: 'plugin' })
-const useBotAtom = atom('cross.useBot', false)
-const botsAtom = atom<BotInfo[]>('cross.bots', [])
+let botRequestSeq = 0
+const botsAtom = atom<BotInfo[] | null>('cross.bots', null)
 const botNameAtom = atom('cross.botName', '')
 const formSurfaceAtom = atom<AgentSurface>('form.surface', 'chat', { persist: 'plugin' })
 const formPromptAtom = atom<string>('form.prompt', '')
@@ -146,7 +145,6 @@ const crossPreviewErrorAtom = atom<string | null>('cross.previewError', null)
 const crossIncludeGitAtom = atom<boolean>('cross.includeGit', true)
 const crossIncludeConversationsAtom = atom<boolean>('cross.includeConversations', true)
 const crossShowPreviewAtom = atom<boolean>('cross.showPreview', false)
-const crossTargetWorkspaceAtom = atom<string>('cross.targetWorkspace', '')
 const crossUserPromptAtom = atom<string>('cross.userPrompt', '')
 
 let crossPreviewRequestSeq = 0
@@ -272,7 +270,6 @@ function closeCrossAgentDrawer(): void {
   set(crossPreviewLoadingAtom, false)
   set(crossPreviewErrorAtom, null)
   set(crossShowPreviewAtom, false)
-  set(crossTargetWorkspaceAtom, '')
   set(crossUserPromptAtom, '')
 }
 
@@ -428,14 +425,6 @@ async function loadCrossAgentPreview(
       return
     }
     set(crossPreviewAtom, preview)
-    const currentTarget = read(crossTargetWorkspaceAtom)
-    const hasCurrent = preview.availableTargets.some((t) => t.workspaceId === currentTarget)
-    if (!hasCurrent) {
-      set(
-        crossTargetWorkspaceAtom,
-        preview.defaultTargetWorkspaceId ?? preview.availableTargets[0]?.workspaceId ?? ''
-      )
-    }
     set(crossPreviewLoadingAtom, false)
   } catch (error) {
     if (seq !== crossPreviewRequestSeq || read(crossAgentDrawerFeatureIdAtom) !== featureId) {
@@ -459,9 +448,8 @@ function toggleCrossAgentDrawer(featureId: string): void {
   set(crossUserPromptAtom, '')
   set(crossPreviewAtom, null)
   set(crossPreviewErrorAtom, null)
-  set(crossTargetWorkspaceAtom, '')
-  set(useBotAtom, false)
   set(crossAgentDrawerFeatureIdAtom, featureId)
+  void loadBots(featureId)
   void loadCrossAgentPreview(featureId, { includeGit: true, includeConversations: true })
 }
 
@@ -482,28 +470,19 @@ function handleToggleCrossContextOption(
   })
 }
 
-async function handleLaunchCrossAgentSubmit(
-  featureId: string,
-  fallbackTargetWorkspaceId: string
-): Promise<void> {
-  const agent = read(formAgentAtom) || 'antigravity'
-  const surface = read(useBotAtom) ? 'bot' : readSelectedSurface()
-  const bot = read(botsAtom).find(b => b.name === read(botNameAtom))
-  const targetWorkspaceId = read(crossTargetWorkspaceAtom).trim() || fallbackTargetWorkspaceId
+async function handleLaunchCrossAgentSubmit(featureId: string): Promise<void> {
+  const bot = read(botsAtom)?.find(b => b.name === read(botNameAtom))
+  if (!bot) return
   const userPrompt = read(crossUserPromptAtom).trim()
   const includeGit = read(crossIncludeGitAtom)
   const includeConversations = read(crossIncludeConversationsAtom)
 
-  if (surface === 'bot' ? !bot : !targetWorkspaceId) {
-    set(feedbackAtom, { tone: 'warning', title: surface === 'bot' ? '请选择 Bot' : '请选择一个宿主工作区' })
-    return
-  }
-
   const res = await runAction(() =>
     plugin.request('feature.launchCrossAgent', {
       featureId,
-      ...(surface === 'bot' && bot ? { botName: bot.name, agent: bot.agent } : { targetWorkspaceId, agent }),
-      surface,
+      surface: 'bot',
+      botName: bot.name,
+      agent: bot.agent,
       ...(userPrompt ? { userPrompt } : {}),
       includeGit,
       includeConversations
@@ -513,10 +492,8 @@ async function handleLaunchCrossAgentSubmit(
     set(snapshotAtom, res.snapshot)
     closeCrossAgentDrawer()
     set(feedbackAtom, {
-      tone: res.fellBackToTerminal ? 'warning' : 'success',
-      title:
-        res.message ||
-        `已在「${res.crossAgent.hostWorkspaceName}」启动跨仓 ${res.crossAgent.agent} 会话`
+      tone: res.crossAgent.chatId ? 'success' : 'warning',
+      title: res.message || `已交给 Bot · ${bot.name}`
     })
   }
 }
@@ -1731,62 +1708,18 @@ function renderLocalBranchRow(
   )
 }
 
-function buildFallbackHostTargets(
-  feature: FeatureGroup,
-  snapshot: DashboardSnapshot,
-  localBranchByKey: ReadonlyMap<string, LocalBranchSnapshot>,
-  worktreeByProjectBranch: ReadonlyMap<string, WorkspaceSnapshot>
-): CrossAgentTargetOption[] {
-  const options: CrossAgentTargetOption[] = []
-  const seen = new Set<string>()
-  const addWs = (ws: WorkspaceSnapshot | undefined, labelPrefix?: string): void => {
-    if (!ws || seen.has(ws.id)) return
-    seen.add(ws.id)
-    const branch = ws.branch || ws.name
-    options.push({
-      workspaceId: ws.id,
-      label: labelPrefix ? `${labelPrefix}（${branch}）` : `${ws.projectName} · ${branch}`,
-      projectName: ws.projectName,
-      branch: ws.branch
-    })
-  }
-
-  for (const wsId of feature.workspaceIds) {
-    addWs(snapshot.workspaces[wsId])
-  }
-  for (const ref of feature.branchRefs ?? []) {
-    const key = branchKey(ref.projectId, ref.branch)
-    const matched = worktreeByProjectBranch.get(key)
-    if (matched) {
-      addWs(matched)
-    } else {
-      const lb = localBranchByKey.get(key)
-      if (lb?.mainWorkspaceId) {
-        addWs(snapshot.workspaces[lb.mainWorkspaceId], `${lb.projectName} 主工作区`)
-      }
-    }
-  }
-  return options
-}
-
-async function selectCrossSurface(value: string): Promise<void> {
-  set(useBotAtom, value === 'bot')
-  if (value !== 'bot') {
-    set(formSurfaceAtom, value === 'terminal' ? 'terminal' : 'chat')
-    return
-  }
+async function loadBots(featureId: string): Promise<void> {
+  const seq = ++botRequestSeq
+  set(botsAtom, null)
+  set(botNameAtom, '')
   const bots = (await plugin.request('bot.list').catch(() => [])).filter(b => !b.paused)
+  if (seq !== botRequestSeq || read(crossAgentDrawerFeatureIdAtom) !== featureId) return
   set(botsAtom, bots)
   set(botNameAtom, (bots.find(b => b.name === 'PM') ?? bots[0])?.name ?? '')
 }
 
-function renderCrossAgentDrawer(
-  feature: FeatureGroup,
-  snapshot: DashboardSnapshot,
-  localBranchByKey: ReadonlyMap<string, LocalBranchSnapshot>,
-  worktreeByProjectBranch: ReadonlyMap<string, WorkspaceSnapshot>,
-  busy: boolean
-) {
+function renderCrossAgentDrawer(feature: FeatureGroup, busy: boolean) {
+  const bots = read(botsAtom)
   const preview = read(crossPreviewAtom)
   const matchingPreview = preview && preview.featureId === feature.id ? preview : null
   const previewLoading = read(crossPreviewLoadingAtom)
@@ -1794,20 +1727,6 @@ function renderCrossAgentDrawer(
   const includeGit = read(crossIncludeGitAtom)
   const includeConversations = read(crossIncludeConversationsAtom)
   const showPreview = read(crossShowPreviewAtom)
-
-  const targetList =
-    matchingPreview && matchingPreview.availableTargets.length > 0
-      ? matchingPreview.availableTargets
-      : buildFallbackHostTargets(feature, snapshot, localBranchByKey, worktreeByProjectBranch)
-
-  const hostOptions = targetList.map((t) => ({ value: t.workspaceId, label: t.label }))
-  const storedTarget = read(crossTargetWorkspaceAtom)
-  const selectedHostWorkspaceId = hostOptions.some((o) => o.value === storedTarget)
-    ? storedTarget
-    : matchingPreview?.defaultTargetWorkspaceId &&
-        hostOptions.some((o) => o.value === matchingPreview.defaultTargetWorkspaceId)
-      ? matchingPreview.defaultTargetWorkspaceId
-      : (hostOptions[0]?.value ?? '')
 
   return (
     <Box border="accent" radius="sm" padding="xs" gap="xs" background="muted">
@@ -1825,6 +1744,22 @@ function renderCrossAgentDrawer(
           {showPreview ? '收起上下文' : '预览上下文'}
         </Button>
       </Row>
+
+      {bots === null ? (
+        <Spinner label="正在加载 Bot…" />
+      ) : bots.length ? (
+        <Select
+          label="目标 Bot"
+          value={read(botNameAtom)}
+          options={bots.map(b => ({ value: b.name, label: b.name }))}
+          disabled={busy}
+          onChange={v => set(botNameAtom, v)}
+        />
+      ) : (
+        <Text size="xs" tone="warning">
+          暂无可用 Bot，请先在 Orca 中创建或启用 Bot（如 PM），再重新打开此抽屉。
+        </Text>
+      )}
 
       {previewLoading ? (
         <Spinner label="正在汇总各仓 Git 与对话上下文..." />
@@ -1877,48 +1812,6 @@ function renderCrossAgentDrawer(
         </Box>
       ) : null}
 
-      <RadioGroup
-        label="启动方式"
-        value={read(useBotAtom) ? 'bot' : readSelectedSurface()}
-        options={[{ value: 'bot', label: 'Bot（推荐，跨仓编排）' }, ...SURFACE_OPTIONS]}
-        disabled={busy}
-        onChange={selectCrossSurface}
-      />
-
-      {read(useBotAtom) ? (
-        read(botsAtom).length ? (
-          <Select
-            label="交给 Bot"
-            value={read(botNameAtom)}
-            options={read(botsAtom).map(b => ({ value: b.name, label: b.name }))}
-            disabled={busy}
-            onChange={v => set(botNameAtom, v)}
-          />
-        ) : <Text size="xs" tone="warning">暂无可用 Bot，请确认 Bot 已启用。</Text>
-      ) : (
-        <Select
-          label="选择智能体"
-          value={read(formAgentAtom)}
-          options={AGENT_OPTIONS}
-          disabled={busy}
-          onChange={(v) => set(formAgentAtom, v)}
-        />
-      )}
-
-      {read(useBotAtom) ? null : hostOptions.length > 0 ? (
-        <Select
-          label="宿主工作区"
-          value={selectedHostWorkspaceId}
-          options={hostOptions}
-          disabled={busy}
-          onChange={(v) => set(crossTargetWorkspaceAtom, v)}
-        />
-      ) : (
-        <Text size="xs" tone="warning">
-          当前需求没有可用的已检出宿主工作区，请先关联工作区或检出本地分支。
-        </Text>
-      )}
-
       <Textarea
         label="本次任务说明（可选）"
         placeholder="例如：基于上面两个仓的改动，继续联调或补充边界处理..."
@@ -1936,10 +1829,10 @@ function renderCrossAgentDrawer(
           size="xs"
           tone="accent"
           icon="bot"
-          disabled={busy || previewLoading || (read(useBotAtom) ? !read(botNameAtom) : !selectedHostWorkspaceId)}
-          onPress={() => handleLaunchCrossAgentSubmit(feature.id, selectedHostWorkspaceId)}
+          disabled={busy || previewLoading || !read(botNameAtom)}
+          onPress={() => handleLaunchCrossAgentSubmit(feature.id)}
         >
-          {read(useBotAtom) ? '交给 Bot' : '带上下文启动'}
+          交给 Bot
         </Button>
       </Row>
     </Box>
@@ -2263,13 +2156,7 @@ function renderFeatureCard(
       </Row>
 
       {isCrossDrawerOpen
-        ? renderCrossAgentDrawer(
-            feature,
-            snapshot,
-            localBranchByKey,
-            worktreeByProjectBranch,
-            busy
-          )
+        ? renderCrossAgentDrawer(feature, busy)
         : renderCardInlineView(feature, activeView, snapshot, busy)}
     </Box>
   )
@@ -2349,6 +2236,7 @@ export function setup(ctx: PanelContext): void {
   void refreshSnapshot(true)
   const initialCrossDrawerId = read(crossAgentDrawerFeatureIdAtom)
   if (initialCrossDrawerId) {
+    void loadBots(initialCrossDrawerId)
     void loadCrossAgentPreview(initialCrossDrawerId)
   }
 }

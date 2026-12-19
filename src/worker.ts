@@ -625,17 +625,21 @@ function openBotChat(bot: string, id: string) {
 }
 
 async function findBotChat(bot: string, subject: string, since: number): Promise<string | null> {
+  const name = subject.trim().toLowerCase()
+  if (!name) return null
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt) await new Promise(resolve => setTimeout(resolve, 250))
     const { chats } = await botCommand(['bot', 'chats', '--bot', bot], 2000).catch(() => ({ chats: [] }))
     if (!Array.isArray(chats)) continue
-    const matches = chats.filter(isRecord).filter(chat => {
-      const title = nonEmptyString(chat.title)
-      return !chat.closed && nonEmptyString(chat.id) &&
-        (title === subject || title?.endsWith(`plugin:feature-hub: ${subject}`))
-    }).sort((a, b) => Number(b.lastActivityAt) - Number(a.lastActivityAt))
-    const latest = matches[0]
-    if (latest && Number(latest.lastActivityAt) >= since) return nonEmptyString(latest.id)
+    const matches = chats.filter(isRecord).filter(chat =>
+      !chat.closed && nonEmptyString(chat.id) && Number(chat.lastActivityAt) >= since &&
+      nonEmptyString(chat.title)?.toLowerCase().includes(name)
+    ).sort((a, b) => Number(b.lastActivityAt) - Number(a.lastActivityAt))
+    const exact = matches.find(chat =>
+      String(chat.title).trim().toLowerCase().replace(/^fh:\s*/, '') === name
+    )
+    const latest = exact ?? matches[0]
+    if (latest) return nonEmptyString(latest.id)
   }
   return null
 }
@@ -1897,7 +1901,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (!contextFilePath) throw workerError('action_failed', '无法写入 Bot 上下文文件')
         const launchedAt = Date.now()
         await botCommand([
-          'orchestration', 'send', '--from', 'plugin:feature-hub', '--to', `bot:${botName}`,
+          'orchestration', 'send', '--from', 'FH', '--to', `bot:${botName}`,
           '--chat', 'new', '--type', 'handoff', '--subject', feature.name, '--body-file', contextFilePath
         ], 10000)
         const chatId = await findBotChat(botName, feature.name, launchedAt)

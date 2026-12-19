@@ -1073,8 +1073,8 @@ describe('worker integration', () => {
       calls.push([...args])
       if (args[1] === 'list') return JSON.stringify({ result: { bots } })
       if (args[1] === 'chats' && args[2] !== 'open') {
-        const chats = [{ title: '需求', id: 'old', lastActivityAt: 1 }]
-        if (++polls > 1) chats.push({ title: 'plugin:feature-hub: 需求', id: 'new', lastActivityAt: Date.now() })
+        const chats = [{ title: '需求 API', id: 'old', lastActivityAt: 1 }]
+        if (++polls > 1) chats.push({ title: '  fh:   需求 api  ', id: 'new', lastActivityAt: Date.now() })
         return JSON.stringify({ result: { chats } })
       }
       return '{"ok":true}'
@@ -1083,7 +1083,7 @@ describe('worker integration', () => {
       assert.deepEqual(await worker.request('bot.list'), bots)
       assert.deepEqual(await worker.request('bot.list'), bots)
       const { feature } = await worker.request('feature.create', {
-        name: '需求', workspaceIds: ['ws-order-sync'], branchRefs: [{ projectId: 'p-pay', branch: 'topic' }]
+        name: '需求 API', workspaceIds: ['ws-order-sync'], branchRefs: [{ projectId: 'p-pay', branch: 'topic' }]
       })
       const featureId = feature.id
       const prompt = '完整说明'.repeat(5000)
@@ -1102,8 +1102,8 @@ describe('worker integration', () => {
       const open = ['bot', 'chats', 'open', 'new', '--bot', 'PM', '--focus', '--json']
       assert.deepEqual(calls, [
         ['bot', 'list', '--json'],
-        ['orchestration', 'send', '--from', 'plugin:feature-hub', '--to', 'bot:PM',
-          '--chat', 'new', '--type', 'handoff', '--subject', '需求', '--body-file', res.contextFilePath, '--json'],
+        ['orchestration', 'send', '--from', 'FH', '--to', 'bot:PM',
+          '--chat', 'new', '--type', 'handoff', '--subject', '需求 API', '--body-file', res.contextFilePath, '--json'],
         poll, poll, open, open
       ])
     } finally {

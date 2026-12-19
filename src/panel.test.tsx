@@ -558,13 +558,14 @@ describe('panel UI', () => {
     const launchInputs: unknown[] = []
     const focusInputs: unknown[] = []
     const clearInputs: unknown[] = []
+    let botNames = ['QA', 'PM']
 
     let snap = buildMockSnapshot()
 
     const host = mockHost({
       requests: {
         'hub.snapshot': () => snap,
-        'bot.list': () => ['QA', 'PM'].map(name => ({
+        'bot.list': () => botNames.map(name => ({
           id: name, name, paused: false, agent: 'codex', specialty: null
         })),
         'feature.previewContext': (input) => {
@@ -598,16 +599,15 @@ describe('panel UI', () => {
         },
         'feature.launchCrossAgent': (input) => {
           launchInputs.push(input)
-          const surface = input.surface ?? 'chat'
           const crossAgent = {
-            ...(input.botName ? { botName: input.botName } : {}),
-            workspaceId: input.targetWorkspaceId || 'ws-order',
-            terminalId: surface === 'terminal' ? 'term-cross-1' : null,
-            sessionId: surface === 'chat' ? 'sess-cross-1' : null,
-            surface,
+            botName: input.botName,
+            workspaceId: '',
+            terminalId: null,
+            chatId: 'bot-chat',
+            surface: 'bot' as const,
             agent: input.agent,
             launchedAt: 1700001800000,
-            hostWorkspaceName: 'payment-service · feature/order-pay',
+            hostWorkspaceName: 'PM',
             contextFilePath: '/tmp/orca-feature-hub/feat-1-context.md'
           }
           const updatedFeature: FeatureGroup = {
@@ -623,10 +623,7 @@ describe('panel UI', () => {
             crossAgent,
             contextFilePath: crossAgent.contextFilePath,
             fellBackToTerminal: false,
-            message:
-              surface === 'chat'
-                ? '已在「payment-service · feature/order-pay」以聊天 (Chat) 模式启动跨仓会话'
-                : '已在「payment-service · feature/order-pay」以CLI (终端) 模式启动跨仓会话',
+            message: '已交给 PM',
             snapshot: snap
           }
         },
@@ -684,56 +681,46 @@ describe('panel UI', () => {
     assert.ok(view.find({ text: /跨仓需求上下文：订单支付改造/ }))
     await view.press({ text: '收起上下文' })
 
-    // Verify surface RadioGroup defaults to 'chat'
-    assert.equal(view.valueOf({ label: '启动方式' }), 'chat')
-
-    // Select agent, host workspace, enter prompt, and launch in Chat mode
-    await view.select({ label: '选择智能体' }, 'claude')
-    await view.select({ label: '宿主工作区' }, 'ws-pay')
+    for (const label of ['启动方式', '选择智能体', '宿主工作区']) {
+      assert.equal(view.find({ label }), null)
+    }
+    assert.equal(view.valueOf({ label: '目标 Bot' }), 'PM')
     await view.type({ label: '本次任务说明（可选）' }, '联合调试两仓回调接口', { replace: true })
-    await view.press({ text: '带上下文启动' })
-
-    assert.deepEqual(launchInputs, [
-      {
-        featureId: 'feat-1',
-        targetWorkspaceId: 'ws-pay',
-        agent: 'claude',
-        surface: 'chat',
-        userPrompt: '联合调试两仓回调接口',
-        includeGit: true,
-        includeConversations: true
-      }
-    ])
-
-    // Bound crossAgent strip appears with agent badge, surface badge ('聊天'), one-click focus and unbind
-    assert.ok(view.find({ text: '切回跨仓会话' }))
-    assert.ok(view.find({ text: 'claude' }))
-    assert.ok(view.find({ type: 'Badge', text: '聊天' }))
-
-    await view.press({ text: '切回跨仓会话' })
-    assert.deepEqual(focusInputs, [{ featureId: 'feat-1' }])
-    assert.ok(view.find({ text: /已切换到跨仓聊天所在工作区/ }))
-
-    // Re-open drawer, switch surface to CLI (terminal), and launch to verify 'CLI' badge
-    await view.press({ text: '跨仓智能体' })
-    await view.select({ label: '启动方式' }, 'terminal')
-    await view.press({ text: '带上下文启动' })
-    assert.equal(launchInputs.length, 2)
-    assert.equal((launchInputs[1] as { surface?: string }).surface, 'terminal')
-    assert.ok(view.find({ type: 'Badge', text: 'CLI' }))
-
-    await view.press({ text: '切回跨仓会话' })
-    assert.ok(view.find({ text: /已切回跨仓会话/ }))
-
-    // Unbind cross-repo agent session
-    await view.press({ label: '解绑跨仓会话 订单支付改造' })
-    assert.deepEqual(clearInputs, [{ featureId: 'feat-1' }])
-    assert.equal(view.find({ text: '切回跨仓会话' }), null)
-    await view.press({ text: '跨仓智能体' })
-    await view.select({ label: '启动方式' }, 'bot')
-    assert.equal(view.valueOf({ label: '交给 Bot' }), 'PM')
-    await view.press({ type: 'Button', text: '交给 Bot' })
+    await view.press({ text: '交给 Bot' })
+    assert.deepEqual(launchInputs, [{
+      featureId: 'feat-1',
+      botName: 'PM',
+      agent: 'codex',
+      surface: 'bot',
+      userPrompt: '联合调试两仓回调接口',
+      includeGit: true,
+      includeConversations: true
+    }])
     assert.ok(view.find({ text: 'Bot · PM' }))
+
+    // Historical bindings still render and support focus and unbind.
+    for (const surface of ['chat', 'terminal'] as const) {
+      snap.features[0].crossAgent = {
+        surface, workspaceId: 'ws-pay', agent: 'claude', launchedAt: 1700001800000,
+        terminalId: surface === 'chat' ? null : 'term-1', hostWorkspaceName: 'payment-service'
+      }
+      await view.post('hub.updated', snap)
+      assert.ok(view.find({ type: 'Badge', text: surface === 'chat' ? '聊天' : 'CLI' }))
+      await view.press({ text: '切回跨仓会话' })
+      await view.press({ label: '解绑跨仓会话 订单支付改造' })
+      assert.equal(view.find({ text: '切回跨仓会话' }), null)
+    }
+    assert.deepEqual(focusInputs, [{ featureId: 'feat-1' }, { featureId: 'feat-1' }])
+    assert.deepEqual(clearInputs, focusInputs)
+
+    botNames = ['QA', 'Dev']
+    await view.press({ text: '跨仓智能体' })
+    assert.equal(view.valueOf({ label: '目标 Bot' }), 'QA')
+    await view.press({ text: '跨仓智能体' })
+    botNames = []
+    await view.press({ text: '跨仓智能体' })
+    assert.ok(view.find({ text: /请先在 Orca 中创建或启用 Bot/ }))
+    assert.equal(view.find({ type: 'Button', text: '交给 Bot' })?.disabled, true)
 
     assert.deepEqual(view.errors, [])
     assert.deepEqual(view.warnings, [])

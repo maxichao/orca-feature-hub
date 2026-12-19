@@ -721,6 +721,7 @@ describe('worker integration', () => {
       assert.deepEqual(calls, [])
       const plan = await prepare()
       const partial = await remove(plan.token)
+      assert.deepEqual(partial, JSON.parse(JSON.stringify(partial)))
       assert.ok(partial.failure?.includes('dirty'))
       assert.deepEqual(partial.snapshot.features[0].workspaceIds, [workspaceIds[1]])
       await worker.emit('workspace.removed', {
@@ -730,7 +731,9 @@ describe('worker integration', () => {
       assert.deepEqual(calls, ['identity:wt2:local:ws-order-sync2', 'identity:wt2:local:ws-pay-sync2'])
       fail = false
       const retry = await worker.request('feature.prepareRemoval', { id, workspaceIds: [workspaceIds[1]] })
-      assert.equal((await remove(retry.token)).deleted, true)
+      const completed = await remove(retry.token)
+      assert.deepEqual(completed, JSON.parse(JSON.stringify(completed)))
+      assert.equal(completed.deleted, true)
       assert.equal(calls.length, 3)
     } finally {
       setOrcaCliExecutor(null)
@@ -839,6 +842,7 @@ describe('worker integration', () => {
 
     // Delete feature
     const del = await worker.request('feature.delete', { id: created.feature.id })
+    assert.deepEqual(del, JSON.parse(JSON.stringify(del)))
     assert.equal(del.deleted, true)
 
     // Verify persistence in storage:own

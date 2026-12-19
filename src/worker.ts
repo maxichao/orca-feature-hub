@@ -1401,7 +1401,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return { nextState, deleted }
       })
       const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
-      return { deleted, snapshot, failure }
+      return failure === undefined ? { deleted, snapshot } : { deleted, snapshot, failure }
     })
   )
 

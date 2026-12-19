@@ -476,6 +476,37 @@ describe('panel UI', () => {
     await view.unmount()
   })
 
+  test('worktree removal requires an explicit choice for each confirmation', async () => {
+    const snap = buildMockSnapshot()
+    const requests: unknown[] = []
+    const host = mockHost({
+      requests: {
+        'hub.snapshot': () => snap,
+        'feature.prepareRemoval': () => ({ token: 'confirmed', targets: ['order', 'pay'] }),
+        'feature.delete': input => {
+          requests.push(input)
+          return { deleted: true, snapshot: snap }
+        }
+      }
+    })
+    const view = await mount(panel, { host })
+    const open = { label: '删除需求 订单支付改造' }
+    const option = { label: '一并删除关联 Worktree（保留 Git 分支）' }
+    await view.press(open)
+    assert.ok(view.find({ text: /order-wt/ }))
+    await view.toggle(option)
+    await view.press({ text: '取消' })
+    assert.deepEqual(requests, [])
+    await view.press(open)
+    await view.press({ text: '确认删除' })
+    await view.press(open)
+    await view.toggle(option)
+    await view.press({ text: '确认删除' })
+    assert.deepEqual(requests, [{ id: 'feat-1' }, { id: 'feat-1', removalToken: 'confirmed' }])
+    assert.deepEqual(view.errors, [])
+    await view.unmount()
+  })
+
   test('supports create, edit, archive, 2-step delete, and scales smoothly with 50 projects', async () => {
     let snap = buildMockSnapshot({
       projects: Array.from({ length: 50 }, (_, i) => ({

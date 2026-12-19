@@ -2,6 +2,7 @@
 // Coordinates persistent feature state, local Git branch scanning, safe branch checkout,
 // live Git & agent status, batch worktree creation, sidebar focus mode, status bar updates,
 // and Orca workspace/agent event subscriptions.
+import { randomUUID } from 'node:crypto'
 import type { Disposable, HostErrorCode, OrcaWorkerApi } from 'orca/worker'
 import {
   buildCrossRepoPrompt,
@@ -1201,6 +1202,87 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  async function removalCommand(args: string[]) {
+    const raw = await activeOrcaCliExec([...args, '--environment', 'local', '--json'], 30000)
+    const response = tryParseJsonObject(raw)
+    if (response?.ok !== true || !isRecord(response.result)) {
+      throw new Error('Orca 未确认操作结果，请刷新后重试')
+    }
+    return response.result
+  }
+
+  async function inspectRemoval(state: FeatureHubStoredState, id: string) {
+    const feature = state.features.find(item => item.id === id)
+    if (!feature) throw new Error('需求已不存在')
+    const [listing, projects, status, inventory, context] = await Promise.all([
+      orca.host.call('workspace.list', { includeStatus: true }),
+      fetchProjects(),
+      removalCommand(['status']),
+      removalCommand(['worktree', 'list', '--limit', '1000']),
+      orca.host.call('workspace.readContext')
+    ])
+    const runtime = status.runtime
+    if (!isRecord(runtime) || !Array.isArray(runtime.capabilities) ||
+        !runtime.capabilities.includes('worktree.remove-branch-policy.v1')) {
+      throw new Error('当前 Orca 无法保证保留 Git 分支')
+    }
+    if (listing.truncated || listing.statusTruncated || inventory.truncated || !Array.isArray(inventory.worktrees)) {
+      throw new Error('无法完整核实工作树状态')
+    }
+    const rows = inventory.worktrees.filter(isRecord)
+    const targets = []
+    for (const workspaceId of feature.workspaceIds) {
+      const ws = listing.workspaces.find(item => item.id === workspaceId)
+      if (!ws) throw new Error('关联工作区已离线或发生变化，请刷新')
+      if (ws.kind !== 'worktree') continue
+      const project = projects.find(item => item.id === ws.projectId)
+      const branch = normalizeBranchName(ws.branch)
+      if (!project?.path || project.kind !== 'git' || !ws.path || !branch ||
+          ws.hostId !== 'local' || project.hostId !== 'local' ||
+          normalizePathForCompare(ws.path) === normalizePathForCompare(project.path)) {
+        throw new Error('仅可清理本地非主工作树：' + ws.path)
+      }
+      const matches = rows.filter(row => row.hostId === ws.hostId && row.path === ws.path)
+      const row = matches[0]
+      if (matches.length !== 1 || !nonEmptyString(row.repoId) || row.isMainWorktree !== false || row.isBare !== false ||
+          typeof row.branch !== 'string' || normalizeBranchName(row.branch) !== branch ||
+          !isRecord(row.identity) || row.identity.executionHostId !== ws.hostId ||
+          typeof row.identity.key !== 'string' || !row.identity.key.startsWith('wt2:local:') ||
+          !rows.some(main => main.repoId === row.repoId && main.hostId === ws.hostId &&
+            main.isMainWorktree === true && main.path === project.path)) {
+        throw new Error('无法核实工作树实例或主库：' + ws.path)
+      }
+      if (creating.has(JSON.stringify([project.id, branch])) ||
+          context?.workspaceId === ws.id || context?.workspaceId === row.id ||
+          context?.workspaceId === row.identity.key ||
+          ws.status?.state !== 'inactive' || ws.status.terminalCount !== 0) {
+        throw new Error('工作树正在使用或状态未知：' + ws.path)
+      }
+      if (state.features.some(other => other.id !== id && (
+        other.workspaceIds.includes(ws.id) || other.crossAgent?.workspaceId === ws.id ||
+        other.branchRefs.some(ref => ref.projectId === project.id && ref.branch === branch)
+      ))) throw new Error('其他需求也关联了工作树：' + ws.path)
+      targets.push({ workspaceId, projectId: project.id, path: ws.path, branch, identity: row.identity.key })
+    }
+    return targets
+  }
+
+  type RemovalTargets = Awaited<ReturnType<typeof inspectRemoval>>
+  let pendingRemoval: { id: string; token: string; targets: RemovalTargets; expires: number } | null = null
+
+  disposables.push(
+    orca.panels.handle('feature.prepareRemoval', input => writeState(async current => {
+      pendingRemoval = null
+      const targets = await inspectRemoval(current, input.id)
+      if (!targets.length || JSON.stringify(targets.map(t => t.workspaceId)) !== JSON.stringify(input.workspaceIds)) {
+        throw new Error('工作树范围已变化，请刷新后重试')
+      }
+      const token = randomUUID()
+      pendingRemoval = { id: input.id, token, targets, expires: Date.now() + 120000 }
+      return { token, targets: targets.map(t => t.path + ' · ' + t.branch) }
+    }))
+  )
+
   // --- Request Handlers ---
 
   disposables.push(
@@ -1253,7 +1335,40 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   disposables.push(
     orca.panels.handle('feature.delete', async (input) => {
+      let failure: string | undefined
       const { nextState, deleted } = await writeState(async current => {
+        const plan = pendingRemoval
+        pendingRemoval = null
+        if (input.removalToken !== undefined) {
+          let removed = 0
+          let attemptedPath = ''
+          try {
+            if (!plan || plan.id !== input.id || plan.token !== input.removalToken || Date.now() > plan.expires) {
+              throw new Error('确认已失效，请重新选择工作树')
+            }
+            for (const target of plan.targets) {
+              const live = await inspectRemoval(current, input.id)
+              if (JSON.stringify(live) !== JSON.stringify(plan.targets.slice(removed))) {
+                throw new Error('工作树身份或关联已变化，请重新确认')
+              }
+              attemptedPath = target.path
+              const result = await removalCommand(['worktree', 'rm', '--worktree', 'identity:' + target.identity])
+              if (result.removing || result.branchDeleted !== false) {
+                throw new Error('Orca 尚未确认移除并保留分支，请刷新核实')
+              }
+              removed++
+              current = detachWorkspaceFromFeature(current, input.id, target.workspaceId).state
+              await saveState(orca.storage, current)
+              gitCache.delete(target.workspaceId)
+              branchCache.delete(target.projectId)
+              attemptedPath = ''
+            }
+          } catch (error) {
+            const detail = attemptedPath ? attemptedPath + '：' : ''
+            failure = '已移除 ' + removed + ' 个 Worktree，需求已保留。' + detail + normalizeErrorMessage(error)
+            return { nextState: current, deleted: false }
+          }
+        }
         if (current.focus?.featureId === input.id) {
           ;({ state: current } = await exitFocusOnState(current))
         }
@@ -1262,7 +1377,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return { nextState, deleted }
       })
       const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
-      return { deleted, snapshot }
+      return { deleted, snapshot, failure }
     })
   )
 
@@ -2101,6 +2216,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       const idsToRemove = new Set<string>([payload.workspaceId])
       if (payload.workspaceListId) {
         idsToRemove.add(payload.workspaceListId)
+      }
+      if (pendingRemoval?.targets.some(target => idsToRemove.has(target.workspaceId))) {
+        pendingRemoval = null
       }
       for (const id of idsToRemove) {
         gitCache.delete(id)

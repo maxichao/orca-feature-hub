@@ -289,9 +289,13 @@ declare module 'orca' {
       }
       output: { feature: FeatureGroup; snapshot: DashboardSnapshot }
     }
+    'feature.prepareRemoval': {
+      input: { id: string; workspaceIds: string[] }
+      output: { token: string; targets: string[] }
+    }
     'feature.delete': {
-      input: { id: string }
-      output: { deleted: boolean; snapshot: DashboardSnapshot }
+      input: { id: string; removalToken?: string }
+      output: { deleted: boolean; snapshot: DashboardSnapshot; failure?: string }
     }
     'feature.attachWorkspaces': {
       input: {

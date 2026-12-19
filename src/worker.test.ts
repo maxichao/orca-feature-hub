@@ -639,6 +639,78 @@ describe('store and auto-grouping', () => {
 })
 
 describe('worker integration', () => {
+  test('removal verifies live identities, protects shared and busy trees and retries partial failure', async () => {
+    const workspaces = createFixtureWorkspaces().slice(0, 2)
+    const projects = createFixtureProjects()
+    const workspaceIds = workspaces.map(ws => ws.id)
+    const host = mockHost({
+      results: {
+        'project.list': () => ({ projects, truncated: false }),
+        'workspace.list': () => ({ workspaces, truncated: false }),
+        'workspace.readContext': () => null,
+        'agents.list': () => ({ agents: [] }),
+        'statusBar.update': () => ({ ok: true })
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    const calls: string[] = []
+    let generation = 1
+    let fail = true
+    const ok = (result: unknown) => JSON.stringify({ ok: true, result })
+    setOrcaCliExecutor(async args => {
+      if (args[0] === 'status') return ok({ runtime: { capabilities: ['worktree.remove-branch-policy.v1'] } })
+      if (args[1] === 'list') return ok({ worktrees: [
+        ...projects.map(p => ({ ...p, repoId: p.id, isMainWorktree: true })),
+        ...workspaces.map(ws => ({
+          ...ws, repoId: ws.projectId, isMainWorktree: false, isBare: false,
+          identity: { key: 'wt2:local:' + ws.id + generation, executionHostId: 'local' }
+        }))
+      ] })
+      assert.deepEqual(args, ['worktree', 'rm', '--worktree', args[3], '--environment', 'local', '--json'])
+      calls.push(args[3])
+      if (fail && calls.length === 2) throw new Error('dirty')
+      return ok({ branchDeleted: false })
+    })
+    try {
+      const { feature } = await worker.request('feature.create', { name: '清理', workspaceIds })
+      const id = feature.id
+      const prepare = () => worker.request('feature.prepareRemoval', { id, workspaceIds })
+      const remove = (removalToken: string) => worker.request('feature.delete', { id, removalToken })
+      await assert.rejects(prepare)
+      for (const ws of workspaces) {
+        ws.status = { state: 'inactive', terminalCount: 0, unread: false, lastActivityAt: null }
+      }
+      const original = workspaces[0].path
+      workspaces[0].path = projects[0].path
+      await assert.rejects(prepare)
+      workspaces[0].path = original
+      const other = await worker.request('feature.create', { name: '共享', workspaceIds })
+      await assert.rejects(prepare)
+      await worker.request('feature.delete', { id: other.feature.id })
+      await assert.rejects(() => worker.request('feature.prepareRemoval', { id, workspaceIds: [workspaceIds[0]] }))
+      const stale = await prepare()
+      generation++
+      assert.equal((await remove(stale.token)).deleted, false)
+      assert.deepEqual(calls, [])
+      const plan = await prepare()
+      const partial = await remove(plan.token)
+      assert.ok(partial.failure?.includes('dirty'))
+      assert.deepEqual(partial.snapshot.features[0].workspaceIds, [workspaceIds[1]])
+      await worker.emit('workspace.removed', {
+        workspaceId: workspaceIds[0], kind: 'worktree', path: original
+      })
+      assert.equal((await remove(plan.token)).deleted, false)
+      assert.deepEqual(calls, ['identity:wt2:local:ws-order-sync2', 'identity:wt2:local:ws-pay-sync2'])
+      fail = false
+      const retry = await worker.request('feature.prepareRemoval', { id, workspaceIds: [workspaceIds[1]] })
+      assert.equal((await remove(retry.token)).deleted, true)
+      assert.equal(calls.length, 3)
+    } finally {
+      setOrcaCliExecutor(null)
+      await worker.deactivate()
+    }
+  })
+
   test('supports feature CRUD, MR links, attach/detach, auto-group apply, and persistence', async () => {
     const projects = createFixtureProjects()
     const workspaces = createFixtureWorkspaces()

@@ -106,6 +106,7 @@ const searchAtom = atom<string>('hub.search', '')
 const tabAtom = atom<'active' | 'archived'>('hub.tab', 'active', { persist: 'plugin' })
 const activeViewAtom = atom<ActiveView>('hub.activeView', { kind: 'none' }, { persist: 'plugin' })
 const feedbackAtom = atom<FeedbackState>('hub.feedback', null)
+const removalAtom = atom<{ token: string; targets: string[] } | null>('hub.removal', null)
 const confirmDeleteAtom = atom<string | null>('hub.confirmDelete', null)
 
 // Form atoms
@@ -839,11 +840,19 @@ async function handleArchiveToggle(feature: FeatureGroup): Promise<void> {
 }
 
 async function handleDeleteFeature(featureId: string): Promise<void> {
-  const res = await runAction(() => plugin.request('feature.delete', { id: featureId }))
+  if (read(busyAtom) || read(confirmDeleteAtom) !== featureId) return
+  const removal = read(removalAtom)
+  const res = await runAction(() => plugin.request('feature.delete', {
+    id: featureId,
+    ...(removal ? { removalToken: removal.token } : {})
+  }))
+  set(removalAtom, null)
+  set(confirmDeleteAtom, null)
   if (res) {
-    set(confirmDeleteAtom, null)
     set(snapshotAtom, res.snapshot)
-    set(feedbackAtom, { tone: 'neutral', title: '已删除需求' })
+    set(feedbackAtom, res.failure
+      ? { tone: 'danger', title: res.failure }
+      : { tone: 'neutral', title: removal ? '已删除需求及关联 Worktree，已保留 Git 分支' : '已删除需求' })
   }
 }
 
@@ -1851,6 +1860,9 @@ function renderFeatureCard(
   const isFocused = snapshot.focus?.featureId === feature.id
   const meta = statusMeta(feature.status)
   const confirmingDelete = read(confirmDeleteAtom) === feature.id
+  const removal = confirmingDelete ? read(removalAtom) : null
+  const linked = confirmingDelete ? feature.workspaceIds.map(id => snapshot.workspaces[id])
+    .filter(ws => ws?.kind === 'worktree') : []
   const isCrossDrawerOpen = read(crossAgentDrawerFeatureIdAtom) === feature.id
   const isBatchOpen = activeView.kind === 'batch-create' && activeView.featureId === feature.id
   const isAttachOpen = activeView.kind === 'attach-workspace' && activeView.featureId === feature.id
@@ -2123,6 +2135,28 @@ function renderFeatureCard(
           </Button>
         </Row>
 
+        {confirmingDelete && (linked.length > 0 || removal) ? (
+          <Stack gap="xs">
+            <Checkbox
+              label="一并删除关联 Worktree（保留 Git 分支）"
+              checked={Boolean(removal)}
+              disabled={busy}
+              onChange={async checked => {
+                set(removalAtom, null)
+                if (!checked) return
+                const plan = await runAction(() => plugin.request('feature.prepareRemoval', {
+                  id: feature.id, workspaceIds: linked.map(ws => ws.id)
+                }))
+                if (plan) set(removalAtom, plan)
+                else set(confirmDeleteAtom, null)
+              }}
+            />
+            <Text>仅限直接关联的工作树（{removal?.targets.length ?? linked.length}）</Text>
+            {(removal?.targets ?? linked.map(ws => ws.path + ' · ' + ws.branch)).map(target =>
+              <Text key={target}>{target}</Text>
+            )}
+          </Stack>
+        ) : null}
         {confirmingDelete ? (
           <Row gap="xs" wrap>
             <Button
@@ -2137,7 +2171,10 @@ function renderFeatureCard(
               size="xs"
               variant="ghost"
               disabled={busy}
-              onPress={() => set(confirmDeleteAtom, null)}
+              onPress={() => {
+                set(removalAtom, null)
+                set(confirmDeleteAtom, null)
+              }}
             >
               取消
             </Button>
@@ -2150,7 +2187,10 @@ function renderFeatureCard(
             tone="danger"
             label={`删除需求 ${feature.name}`}
             disabled={busy}
-            onPress={() => set(confirmDeleteAtom, feature.id)}
+            onPress={() => {
+              set(removalAtom, null)
+              set(confirmDeleteAtom, feature.id)
+            }}
           />
         )}
       </Row>

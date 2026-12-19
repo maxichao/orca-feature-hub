@@ -2,7 +2,6 @@
 // Coordinates persistent feature state, local Git branch scanning, safe branch checkout,
 // live Git & agent status, batch worktree creation, sidebar focus mode, status bar updates,
 // and Orca workspace/agent event subscriptions.
-import { randomUUID } from 'node:crypto'
 import type { Disposable, HostErrorCode, OrcaWorkerApi } from 'orca/worker'
 import {
   buildCrossRepoPrompt,
@@ -1277,7 +1276,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!targets.length || JSON.stringify(targets.map(t => t.workspaceId)) !== JSON.stringify(input.workspaceIds)) {
         throw new Error('工作树范围已变化，请刷新后重试')
       }
-      const token = randomUUID()
+      const token = globalThis.crypto.randomUUID()
       pendingRemoval = { id: input.id, token, targets, expires: Date.now() + 120000 }
       return { token, targets: targets.map(t => t.path + ' · ' + t.branch) }
     }))

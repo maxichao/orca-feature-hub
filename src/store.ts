@@ -154,6 +154,11 @@ function normalizeCrossAgent(raw: unknown): FeatureCrossAgent | null {
   return {
     workspaceId: workspaceId ?? '',
     ...(surface === 'bot' ? {
+      ...(isRecord(raw.pendingChat) && typeof raw.pendingChat.subject === 'string' &&
+        Array.isArray(raw.pendingChat.existingIds) && raw.pendingChat.existingIds.every(id => typeof id === 'string')
+        ? { pendingChat: { subject: raw.pendingChat.subject, existingIds: raw.pendingChat.existingIds as string[] } } : {}),
+      ...(typeof raw.hostId === 'string' && raw.hostId ? { hostId: raw.hostId } : {}),
+      ...(typeof raw.botId === 'string' && raw.botId ? { botId: raw.botId } : {}),
       botName: typeof raw.botName === 'string' ? raw.botName.trim() : null,
       chatId: typeof raw.chatId === 'string' ? raw.chatId.trim() : null
     } : {}),
@@ -165,6 +170,12 @@ function normalizeCrossAgent(raw: unknown): FeatureCrossAgent | null {
     surface,
     sessionId
   }
+}
+
+function remoteRefs(value: unknown): NonNullable<FeatureGroup['remoteRefs']> {
+  if (!Array.isArray(value)) return []
+  return value.filter(r => isRecord(r) && typeof r.hostId === 'string' && r.hostId &&
+    (r.kind === 'workspace' || r.kind === 'project') && typeof r.id === 'string' && r.id)
 }
 
 function normalizeFeature(raw: unknown): FeatureGroup | null {
@@ -191,6 +202,7 @@ function normalizeFeature(raw: unknown): FeatureGroup | null {
     status,
     notes,
     mrLinks,
+    ...(Array.isArray(raw.remoteRefs) ? {remoteRefs: remoteRefs(raw.remoteRefs)} : {}),
     workspaceIds,
     branchRefs,
     crossAgent,
@@ -269,6 +281,7 @@ export function createFeature(
   input: {
     name: string
     status?: FeatureStatus
+    remoteRefs?: FeatureGroup['remoteRefs']
     notes?: string
     workspaceIds?: string[]
     branchRefs?: FeatureBranchRef[]
@@ -292,6 +305,7 @@ export function createFeature(
   })
   const feature: FeatureGroup = {
     id: generateId('feat'),
+    ...(input.remoteRefs ? {remoteRefs: remoteRefs(input.remoteRefs)} : {}),
     name,
     status,
     notes: (input.notes ?? '').trim(),
@@ -317,6 +331,7 @@ export function updateFeature(
     id: string
     name?: string
     status?: FeatureStatus
+    remoteRefs?: FeatureGroup['remoteRefs']
     notes?: string
   },
   now = Date.now()
@@ -338,6 +353,7 @@ export function updateFeature(
     name: nextName,
     status: nextStatus,
     notes: nextNotes,
+    ...(input.remoteRefs ? {remoteRefs: remoteRefs(input.remoteRefs)} : {}),
     updatedAt: now
   }
   const features = [...state.features]

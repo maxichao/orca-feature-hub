@@ -1,3 +1,4 @@
+import { mirrorFeatures, remoteBody, selectedLines, type RemoteSelection } from './windows-model'
 // Components sidebar panel for 跨项目需求管家 (local.feature-hub).
 import {
   atom,
@@ -114,6 +115,8 @@ const confirmDeleteAtom = atom<string | null>('hub.confirmDelete', null)
 // Form atoms
 const formNameAtom = atom<string>('form.name', '')
 const formStatusAtom = atom<FeatureStatus>('form.status', 'in-progress')
+const formWindowsRefs = atom<RemoteSelection[]>('form.windowsRefs', [])
+const windowsSearch = atom('form.windowsSearch', '')
 const formNotesAtom = atom<string>('form.notes', '')
 const formWithBatchAtom = atom<boolean>('form.withBatch', false)
 const formBranchAtom = atom<string>('form.branch', '')
@@ -252,6 +255,8 @@ function resetForms(): void {
   set(formNameAtom, '')
   set(formStatusAtom, 'in-progress')
   set(formNotesAtom, '')
+  set(formWindowsRefs, [])
+  set(windowsSearch, '')
   set(formWithBatchAtom, false)
   set(formBranchAtom, '')
   set(formBaseBranchAtom, '')
@@ -304,7 +309,7 @@ async function runAction<T>(fn: () => Promise<T>): Promise<T | undefined> {
 async function refreshSnapshot(refreshGit: boolean): Promise<void> {
   set(busyAtom, true)
   try {
-    const next = await plugin.request('hub.snapshot', { refreshGit })
+    const next = await plugin.request('hub.snapshot', { refreshGit, syncWindows: true })
     set(snapshotAtom, next)
     set(loadingAtom, false)
   } catch (error) {
@@ -334,6 +339,7 @@ function openEditFeatureView(feature: FeatureGroup): void {
   set(formNameAtom, feature.name)
   set(formStatusAtom, feature.status)
   set(formNotesAtom, feature.notes)
+  set(formWindowsRefs, feature.remoteRefs || [])
   set(feedbackAtom, null)
   set(activeViewAtom, { kind: 'edit-feature', featureId: feature.id })
 }
@@ -453,7 +459,7 @@ function toggleCrossAgentDrawer(featureId: string): void {
   set(crossPreviewErrorAtom, null)
   set(crossAgentDrawerFeatureIdAtom, featureId)
   void loadBots(featureId)
-  void loadCrossAgentPreview(featureId, { includeGit: true, includeConversations: true })
+  if (!targetWindows(featureId)) void loadCrossAgentPreview(featureId, { includeGit: true, includeConversations: true })
 }
 
 function handleToggleCrossContextOption(
@@ -473,10 +479,16 @@ function handleToggleCrossContextOption(
   })
 }
 
+function botKey(bot: BotInfo): string {
+  return JSON.stringify([bot.hostId || null, bot.id])
+}
+
 async function handleLaunchCrossAgentSubmit(featureId: string): Promise<void> {
-  const bot = read(botsAtom)?.find(b => b.name === read(botNameAtom))
+  const bot = read(botsAtom)?.find(b => botKey(b) === read(botNameAtom))
   if (!bot) return
-  const userPrompt = read(crossUserPromptAtom).trim()
+  const snapshot = read(snapshotAtom)
+  const feature = [...(snapshot?.features || []), ...mirrorFeatures(snapshot?.windows)].find(f => f.id === featureId)
+  const userPrompt = bot.hostId && feature && targetWindows(featureId) ? remoteBody(feature, snapshot?.windows, read(crossUserPromptAtom)) : read(crossUserPromptAtom).trim()
   const includeGit = read(crossIncludeGitAtom)
   const includeConversations = read(crossIncludeConversationsAtom)
 
@@ -485,6 +497,8 @@ async function handleLaunchCrossAgentSubmit(featureId: string): Promise<void> {
       featureId,
       surface: 'bot',
       botName: bot.name,
+      botId: bot.id,
+      ...(bot.hostId ? { hostId: bot.hostId } : {}),
       agent: bot.agent,
       ...(userPrompt ? { userPrompt } : {}),
       includeGit,
@@ -591,7 +605,7 @@ async function handleCreateFeatureSubmit(): Promise<void> {
 
   if (!withBatch) {
     const res = await runAction(() =>
-      plugin.request('feature.create', { name, status, notes })
+      plugin.request('feature.create', { name, status, notes, ...(read(formWindowsRefs).length ? {remoteRefs: read(formWindowsRefs)} : {}) })
     )
     if (res) {
       set(snapshotAtom, res.snapshot)
@@ -614,7 +628,7 @@ async function handleCreateFeatureSubmit(): Promise<void> {
   }
 
   const res = await runAction(async () => {
-    const created = await plugin.request('feature.create', { name, status, notes })
+    const created = await plugin.request('feature.create', { name, status, notes, ...(read(formWindowsRefs).length ? {remoteRefs: read(formWindowsRefs)} : {}) })
     return plugin.request('feature.batchCreateWorktrees', {
       featureId: created.feature.id,
       branchName,
@@ -638,7 +652,7 @@ async function handleEditFeatureSubmit(featureId: string): Promise<void> {
     return
   }
   const res = await runAction(() =>
-    plugin.request('feature.update', { id: featureId, name, status, notes })
+    plugin.request('feature.update', { id: featureId, name, status, notes, ...(read(formWindowsRefs).length || read(snapshotAtom)?.features.find(f => f.id === featureId)?.remoteRefs ? { remoteRefs: read(formWindowsRefs) } : {}) })
   )
   if (res) {
     set(snapshotAtom, res.snapshot)
@@ -916,7 +930,21 @@ async function handleApplyAutoGroup(
 
 // --- Sub-views ---
 
-function renderProjectPicker(projects: readonly ProjectSnapshot[], busy: boolean) {
+const expandedLists = atom<Record<string, boolean>>('hub.expandedWorkspaceLists', {})
+
+function listGroup(identity: string[], title: string, count: number, content: () => ReturnType<typeof jsx>) {
+  const key = JSON.stringify(identity)
+  const collapsed = !read(expandedLists)[key]
+  return <Stack gap="xs">
+    <Row wrap><Button size="xs" variant="ghost"
+      onPress={() => update(expandedLists, previous => ({ ...previous, [key]: !previous[key] }))}>
+      {(collapsed ? '▸ ' : '▾ ') + title + '（' + count + '）'}
+    </Button></Row>
+    {collapsed ? null : content()}
+  </Stack>
+}
+
+function renderProjectPicker(projects: readonly ProjectSnapshot[], busy: boolean, scope: string) {
   const gitProjects = projects
     .filter((p) => p.kind === 'git')
     .sort((a, b) => a.name.localeCompare(b.name))
@@ -934,7 +962,7 @@ function renderProjectPicker(projects: readonly ProjectSnapshot[], busy: boolean
   const visibleProjects = showAll ? filtered : filtered.slice(0, MAX_VISIBLE_PROJECTS)
   const hiddenMoreCount = filtered.length - visibleProjects.length
 
-  return (
+  return listGroup(['git-picker',scope], '可选 Git 仓库', filtered.length, () => (
     <Stack gap="xs">
       <Row justify="between" align="center" gap="xs" wrap>
         <Text size="xs" weight="medium">
@@ -988,7 +1016,35 @@ function renderProjectPicker(projects: readonly ProjectSnapshot[], busy: boolean
         </Button>
       ) : null}
     </Stack>
-  )
+  ))
+}
+
+function targetWindows(id: string) {
+  const snapshot = read(snapshotAtom)
+  const source = mirrorFeatures(snapshot?.windows).find(f => f.id === id)
+  return source ? snapshot?.windows?.hostId : snapshot?.features.find(f => f.id === id)?.remoteRefs?.[0]?.hostId
+}
+
+function renderWindowsPicker(snapshot: DashboardSnapshot, busy: boolean, scope: string) {
+  const mirror = snapshot.windows
+  if (!mirror) return null
+  const selected = read(formWindowsRefs)
+  const search = read(windowsSearch).trim().toLowerCase()
+  const options = [...mirror.projects.map(item => ({item, kind: 'project' as const})),
+    ...mirror.workspaces.map(item => ({item,kind: 'workspace' as const}))]
+  const visible = options.filter(({item}) => [item.name,item.branch,mirror.projects.find(p => p.id === item.projectId)?.name]
+    .some(s => s?.toLowerCase().includes(search)))
+  return listGroup(['windows-picker',mirror.hostId,scope], 'Windows 项目和工作区', visible.length, () => <Stack gap="xs"><Input label="搜索 Windows 项目或工作区" value={read(windowsSearch)} onChange={v => set(windowsSearch,v)} />
+    {selected.length ? listGroup(['windows-selected',mirror.hostId,scope], '已选 Windows 关联', selected.length, () => <Stack gap="xs">{selected.map((ref,i) => <Button key={JSON.stringify(ref)} size="xs" disabled={busy} onPress={() => set(formWindowsRefs,selected.filter((_,j) => i !== j))}>
+      {selectedLines([ref],mirror)[0] + ' ×'}</Button>)}</Stack>) : null}
+    <Select label="添加 Windows 关联" value="choose" disabled={busy} options={[{value:'choose',label:'选择项目或工作区'},...visible.map(({item,kind}) => ({
+      value: JSON.stringify([kind,item.id]), label: selectedLines([{hostId:mirror.hostId,kind,id:item.id}],mirror)[0]
+    }))]} onChange={v => {
+      const opt = visible.find(({item,kind}) => JSON.stringify([kind,item.id]) === v)
+      if (opt && !selected.some(r => r.hostId === mirror.hostId && r.kind === opt.kind && r.id === opt.item.id)) {
+        set(formWindowsRefs,[...selected,{hostId:mirror.hostId,kind:opt.kind,id:opt.item.id}])
+      }
+    }} /></Stack>)
 }
 
 function renderGlobalActiveView(view: ActiveView, snapshot: DashboardSnapshot, busy: boolean) {
@@ -1043,9 +1099,8 @@ function renderGlobalActiveView(view: ActiveView, snapshot: DashboardSnapshot, b
                     <Code>{candidate.branchDisplay}</Code>
                   </Row>
                   {candidate.workspaces.length > 0 ? (
-                    <Text size="xs" muted>
-                      {`工作区：${candidate.workspaces.map((w) => w.projectName).join('、')}`}
-                    </Text>
+                    listGroup(['auto-group',candidate.key], '工作区', candidate.workspaces.length, () =>
+                      <Text size="xs" muted>{candidate.workspaces.map(w => w.projectName).join('、')}</Text>)
                   ) : null}
                   {localBranches.length > 0 ? (
                     <Text size="xs" muted>
@@ -1154,6 +1209,7 @@ function renderGlobalActiveView(view: ActiveView, snapshot: DashboardSnapshot, b
           disabled={busy}
           onChange={(v) => set(formNotesAtom, v)}
         />
+        {renderWindowsPicker(snapshot,busy,'create')}
         <Switch
           label="同时批量跨仓建分支"
           checked={withBatch}
@@ -1176,7 +1232,7 @@ function renderGlobalActiveView(view: ActiveView, snapshot: DashboardSnapshot, b
               disabled={busy}
               onChange={(v) => set(formBaseBranchAtom, v)}
             />
-            {renderProjectPicker(snapshot.projects, busy)}
+            {renderProjectPicker(snapshot.projects, busy, 'create')}
           </Stack>
         ) : null}
         <Row justify="end" gap="xs" wrap>
@@ -1246,6 +1302,7 @@ function renderCardInlineView(
           disabled={busy}
           onChange={(v) => set(formNotesAtom, v)}
         />
+        {renderWindowsPicker(snapshot,busy,feature.id)}
         <Row justify="end" gap="xs" wrap>
           <Button size="xs" variant="ghost" disabled={busy} onPress={closeActiveView}>
             取消
@@ -1289,7 +1346,7 @@ function renderCardInlineView(
           disabled={busy}
           onChange={(v) => set(formBaseBranchAtom, v)}
         />
-        {renderProjectPicker(snapshot.projects, busy)}
+        {renderProjectPicker(snapshot.projects, busy, feature.id)}
         <Row justify="end" gap="xs" wrap>
           <Button size="xs" variant="ghost" disabled={busy} onPress={closeActiveView}>
             取消
@@ -1371,10 +1428,7 @@ function renderCardInlineView(
         ) : (
           <Stack gap="xs">
             {wsCandidates.length > 0 ? (
-              <Stack gap="xs">
-                <Text size="xs" weight="medium">
-                  已检出 Worktree（{wsCandidates.length}）
-                </Text>
+              listGroup(['attach',feature.id,'worktrees'], '已检出 Worktree', wsCandidates.length, () => (
                 <Box border radius="sm" padding="xs" gap="xs" maxHeight={150} scroll="y" background="card">
                   {wsCandidates.map((ws) => (
                     <Checkbox
@@ -1386,13 +1440,10 @@ function renderCardInlineView(
                     />
                   ))}
                 </Box>
-              </Stack>
+              ))
             ) : null}
             {branchCandidates.length > 0 ? (
-              <Stack gap="xs">
-                <Text size="xs" weight="medium">
-                  未检出本地分支（{branchCandidates.length}）
-                </Text>
+              listGroup(['attach',feature.id,'branches'], '未检出本地分支', branchCandidates.length, () => (
                 <Box border radius="sm" padding="xs" gap="xs" maxHeight={150} scroll="y" background="card">
                   {branchCandidates.map((lb) => {
                     const key = branchKey(lb.projectId, lb.branch)
@@ -1408,7 +1459,7 @@ function renderCardInlineView(
                     )
                   })}
                 </Box>
-              </Stack>
+              ))
             ) : null}
           </Stack>
         )}
@@ -1726,14 +1777,18 @@ async function loadBots(featureId: string): Promise<void> {
   const seq = ++botRequestSeq
   set(botsAtom, null)
   set(botNameAtom, '')
-  const bots = (await plugin.request('bot.list').catch(() => [])).filter(b => !b.paused)
+  const hostId = targetWindows(featureId)
+  const bots = (await plugin.request('bot.list').catch(() => [])).filter(b => !b.paused && (!hostId || b.hostId === hostId))
   if (seq !== botRequestSeq || read(crossAgentDrawerFeatureIdAtom) !== featureId) return
   set(botsAtom, bots)
-  set(botNameAtom, (bots.find(b => b.name === 'PM') ?? bots[0])?.name ?? '')
+  const local = bots.filter(b => !b.hostId)
+  const preferred = (hostId ? bots.find(b => b.name === 'PM-win') : undefined) ?? local.find(b => b.name === 'PM-mac') ?? local.find(b => b.name === 'PM') ?? local[0]
+  set(botNameAtom, preferred ? botKey(preferred) : '')
 }
 
 function renderCrossAgentDrawer(feature: FeatureGroup, busy: boolean) {
   const bots = read(botsAtom)
+  const remote = bots?.find(b => botKey(b) === read(botNameAtom) && b.hostId)
   const preview = read(crossPreviewAtom)
   const matchingPreview = preview && preview.featureId === feature.id ? preview : null
   const previewLoading = read(crossPreviewLoadingAtom)
@@ -1752,7 +1807,7 @@ function renderCrossAgentDrawer(feature: FeatureGroup, busy: boolean) {
           size="xs"
           variant="ghost"
           icon={showPreview ? 'collapse' : 'expand'}
-          disabled={busy || previewLoading || !matchingPreview}
+          disabled={busy || !!remote || previewLoading || !matchingPreview}
           onPress={() => update(crossShowPreviewAtom, (v) => !v)}
         >
           {showPreview ? '收起上下文' : '预览上下文'}
@@ -1765,7 +1820,7 @@ function renderCrossAgentDrawer(feature: FeatureGroup, busy: boolean) {
         <Select
           label="目标 Bot"
           value={read(botNameAtom)}
-          options={bots.map(b => ({ value: b.name, label: b.name }))}
+          options={bots.map(b => ({ value: botKey(b), label: `${b.hostName || '本机'} · ${b.name}` }))}
           disabled={busy}
           onChange={v => set(botNameAtom, v)}
         />
@@ -1775,7 +1830,9 @@ function renderCrossAgentDrawer(feature: FeatureGroup, busy: boolean) {
         </Text>
       )}
 
-      {previewLoading ? (
+      {remote ? (
+        <Box border padding="xs"><Text tone="warning">仅将以下标题和任务说明发送至 {remote.hostName}。请核对敏感内容。</Text><Code block>{feature.name + '\n' + remoteBody(feature, read(snapshotAtom)?.windows, read(crossUserPromptAtom))}</Code></Box>
+      ) : previewLoading ? (
         <Spinner label="正在汇总各仓 Git 与对话上下文..." />
       ) : previewError ? (
         <Row justify="between" align="center" gap="xs" wrap>
@@ -1803,7 +1860,7 @@ function renderCrossAgentDrawer(feature: FeatureGroup, busy: boolean) {
         </Row>
       ) : null}
 
-      <Stack gap="xs">
+      {!remote && <Stack gap="xs">
         <Checkbox
           label="带入各仓 Git 提交与改动"
           checked={includeGit}
@@ -1818,9 +1875,9 @@ function renderCrossAgentDrawer(feature: FeatureGroup, busy: boolean) {
             handleToggleCrossContextOption(feature.id, 'conversations', checked)
           }
         />
-      </Stack>
+      </Stack>}
 
-      {showPreview && matchingPreview ? (
+      {!remote && showPreview && matchingPreview ? (
         <Box border radius="sm" padding="xs" maxHeight={200} scroll="y" background="card">
           <Code block>{matchingPreview.previewMarkdown}</Code>
         </Box>
@@ -1843,7 +1900,7 @@ function renderCrossAgentDrawer(feature: FeatureGroup, busy: boolean) {
           size="xs"
           tone="accent"
           icon="bot"
-          disabled={busy || previewLoading || !read(botNameAtom)}
+          disabled={busy || (!remote && previewLoading) || !read(botNameAtom)}
           onPress={() => handleLaunchCrossAgentSubmit(feature.id)}
         >
           交给 Bot
@@ -1983,7 +2040,7 @@ function renderFeatureCard(
         </Row>
       ) : null}
 
-      <Stack gap="xs">
+      {listGroup(['local-card',feature.id], '关联工作区和分支', totalItemCount, () => <Stack gap="xs">
         {totalItemCount === 0 ? (
           <Text size="xs" muted>
             暂未关联仓库工作区或分支，点击下方「关联仓」或「批量建分支」添加。
@@ -2023,18 +2080,18 @@ function renderFeatureCard(
             })}
           </Stack>
         )}
-      </Stack>
+      </Stack>)}
 
       {(snapshot.batchJobs ?? []).filter(job => job.featureId === feature.id).map(job => (
         <Box key={job.jobId} border radius="sm" padding="xs" gap="xs">
           <Text size="xs" weight="semibold">
             {job.branchName} · {job.results.filter(r => r.status !== 'creating').length}/{job.results.length}
           </Text>
-          {job.results.map(r => (
+          {listGroup(['batch',feature.id,job.jobId], '工作区创建结果', job.results.length, () => <Stack gap="xs">{job.results.map(r => (
             <Text key={r.projectId} size="xs" tone={r.status === 'failed' ? 'danger' : 'neutral'}>
               {`${r.projectName} · ${r.status === 'creating' ? '创建中' : r.status === 'skipped' ? '跳过' : r.ok ? '成功' : '失败'}${r.error ? ' · ' + r.error : ''}`}
             </Text>
-          ))}
+          ))}</Stack>)}
         </Box>
       ))}
 
@@ -2054,7 +2111,7 @@ function renderFeatureCard(
               </Button>
               <Badge tone="accent">{feature.crossAgent.agent}</Badge>
               {feature.crossAgent.surface === 'bot' ? (
-                <Badge tone="accent">{`Bot · ${feature.crossAgent.botName}`}</Badge>
+                <Badge tone="accent">{`Bot · ${feature.crossAgent.hostId ? feature.crossAgent.hostWorkspaceName + ' · ' : ''}${feature.crossAgent.botName}`}</Badge>
               ) : <Badge tone={surfaceBadgeMeta(feature.crossAgent.surface).tone}>
                 {surfaceBadgeMeta(feature.crossAgent.surface).label}
               </Badge>}
@@ -2143,10 +2200,7 @@ function renderFeatureCard(
         {confirmingDelete && (linked.length > 0 || removal) ? (
           jsx(Checkbox, {
             label: '一并删除关联 Worktree',
-            description: [
-              '仅限直接关联的工作树（' + (removal?.targets.length ?? linked.length) + '）',
-              ...(removal?.targets ?? linked.map(ws => ws.projectName + ' · ' + ws.branch + ' · ' + ws.path))
-            ].join('\n'),
+            description: '仅限直接关联的工作树',
             checked: Boolean(removal),
             disabled: busy,
             onChange: async checked => {
@@ -2160,6 +2214,10 @@ function renderFeatureCard(
             }
           } satisfies CheckboxProps)
         ) : null}
+        {confirmingDelete && (linked.length || removal) ? listGroup(['removal',feature.id], '待确认工作区',
+          removal?.targets.length ?? linked.length, () => <Text size="xs">{
+            (removal?.targets ?? linked.map(ws => ws.projectName + ' · ' + ws.branch + ' · ' + ws.path)).join('\n')
+          }</Text>) : null}
         {removal ? jsx(Checkbox, {
           label: '同时删除对应的本地分支',
           description: '仅删除 Orca 能确认已合并的本地分支，其他分支保留。',
@@ -2287,7 +2345,7 @@ export function setup(ctx: PanelContext): void {
   const initialCrossDrawerId = read(crossAgentDrawerFeatureIdAtom)
   if (initialCrossDrawerId) {
     void loadBots(initialCrossDrawerId)
-    void loadCrossAgentPreview(initialCrossDrawerId)
+    if (!targetWindows(initialCrossDrawerId)) void loadCrossAgentPreview(initialCrossDrawerId)
   }
 }
 
@@ -2414,6 +2472,23 @@ export default function Panel() {
         </Callout>
       ) : null}
 
+      {snapshot?.windowsError ? <Text tone="warning">{'Windows · ' + snapshot.windowsError + '（保留上次成功数据）'}</Text> : null}
+      {snapshot?.windows ? <Box border padding="xs" gap="xs">
+        <Text weight="semibold">{`Windows · ${snapshot.windows.cards.length} 需求 · ${snapshot.windows.projects.length} 项目 · ${snapshot.windows.workspaces.length} 工作区`}</Text>
+        <Text size="xs">{['清单', snapshot.windows.inventoryAt ? new Date(snapshot.windows.inventoryAt).toLocaleString() : '尚未同步', '需求', snapshot.windows.cardsAt ? new Date(snapshot.windows.cardsAt).toLocaleString() : '尚未同步'].join(' · ')}</Text>
+        {listGroup(['windows',snapshot.windows.hostId], 'Windows 同步需求', snapshot.windows.cards.length, () => <Stack gap="xs">{mirrorFeatures(snapshot.windows).filter(f => !search || [f.name,f.notes,...selectedLines(f.remoteRefs || [],snapshot.windows)].join(' ').toLowerCase().includes(search.toLowerCase())).map(f =>
+          <Box key={f.id} border padding="xs"><Text weight="semibold">{f.name + ' · ' + statusMeta(f.status).label}</Text>
+            {f.notes ? <Text size="xs">{f.notes}</Text> : null}
+            {listGroup(['windows-card',f.id], 'Windows 关联项目、工作区和分支',
+              (f.remoteRefs?.length || 0) + (f.windowsBranches?.length || 0), () => <Text size="xs">{
+                [...selectedLines(f.remoteRefs || [],snapshot.windows), ...(f.windowsBranches || []).map(b =>
+                  (snapshot.windows?.projects.find(p => p.id === b.projectId)?.name || b.projectId) + ' · ' + b.branch)].join('\n') || '暂无关联'
+              }</Text>)}
+            {snapshot.windowsBindings?.[f.id] ? <Button size="xs" onPress={() => handleFocusCrossAgent(f.id)}>切回 Windows 会话</Button> :
+              <Button size="xs" onPress={() => toggleCrossAgentDrawer(f.id)}>预览 Windows 交接</Button>}
+            {read(crossAgentDrawerFeatureIdAtom) === f.id ? renderCrossAgentDrawer(f,busy) : null}
+          </Box>)}</Stack>)}
+      </Box> : null}
       {snapshot ? renderGlobalActiveView(activeView, snapshot, busy) : null}
 
       <Input

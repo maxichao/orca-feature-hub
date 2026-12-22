@@ -139,6 +139,57 @@ function buildMockSnapshot(overrides: Partial<DashboardSnapshot> = {}): Dashboar
 }
 
 describe('panel UI', () => {
+  test('searches Windows projects without worktrees and previews only the matching paired host', async () => {
+    const snapshot = buildMockSnapshot({windows:{hostId:'pilot',installationId:'i',updatedAt:1,projects:[
+      {id:'empty',name:'Windows-only'}],workspaces:[],cards:[{id:'feat-1',name:'Source',status:'testing',
+        notes:'Remote note',workspaceIds:[],branchRefs:[{projectId:'empty',branch:'topic'}]}]}})
+    let saved = false
+    const host = mockHost({requests:{
+      'hub.snapshot': () => snapshot,
+      'feature.create': input => {
+        assert.deepEqual(input.remoteRefs,[{kind:'project',hostId:'pilot',id:'empty'}])
+        saved = true
+        return {snapshot,feature:snapshot.features[0]}
+      },
+      'bot.list': () => [
+        {id:'local',name:'PM-win',paused:false,agent:'codex',specialty:null},
+        {id:'win',hostId:'pilot',hostName:'example-host',name:'PM-win',paused:false,agent:'codex',specialty:null}]
+    }})
+    const view = await mount(panel,{host})
+    await view.press({text:'新建'})
+    await view.press({text:'▸ Windows 项目和工作区（1）'})
+    await view.type({label:'需求名称'},'Linked')
+    await view.type({label:'搜索 Windows 项目或工作区'},'Windows-only')
+    await view.select({label:'添加 Windows 关联'},JSON.stringify(['project','empty']))
+    await view.press({text:'▾ Windows 项目和工作区（1）'})
+    assert.equal(view.find({label:'添加 Windows 关联'}),null)
+    await view.post('hub.updated',snapshot)
+    await view.press({text:'▸ Windows 项目和工作区（1）'})
+    assert.equal(view.valueOf({label:'搜索 Windows 项目或工作区'}),'Windows-only')
+    assert.ok(view.find({text:'▸ 已选 Windows 关联（1）'}))
+    await view.press({text:'创建需求'})
+    assert.ok(saved)
+    assert.ok(view.find({text:'▸ 关联工作区和分支（2）'}))
+    await view.press({text:'▸ Windows 同步需求（1）'})
+    assert.equal(view.find({text:'改动 3'}),null)
+    assert.ok(view.find({text:'▸ Windows 关联项目、工作区和分支（2）'}))
+    await view.press({text:'▾ Windows 同步需求（1）'})
+    await view.post('hub.updated',snapshot)
+    await view.press({text:'▸ Windows 同步需求（1）'})
+    assert.ok(view.find({text:'▸ Windows 关联项目、工作区和分支（2）'}))
+    await view.press({text:'▸ 关联工作区和分支（2）'})
+    await view.post('hub.updated',snapshot)
+    assert.ok(view.find({text:'改动 3'}))
+    await view.press({text:'预览 Windows 交接'})
+    assert.equal(view.valueOf({label:'目标 Bot'}),JSON.stringify(['pilot','win']))
+    assert.ok(view.find({type:'Code',text:/Remote note[\s\S]*Windows-only[\s\S]*topic/}))
+    await view.unmount()
+    const reopened = await mount(panel,{host})
+    assert.ok(reopened.find({text:'▸ Windows 同步需求（1）'}))
+    assert.ok(reopened.find({text:'▸ 关联工作区和分支（2）'}))
+    await reopened.unmount()
+  })
+
   test('renders features, git/agent badges, search, tabs, and opens MR link via shell.openExternal', async () => {
     const snap = buildMockSnapshot()
     const host = mockHost({
@@ -150,6 +201,7 @@ describe('panel UI', () => {
     const view = await mount(panel, { host })
 
     assert.ok(view.find({ text: '订单支付改造' }))
+    await view.press({text:/▸ 关联工作区和分支/})
     assert.ok(view.find({ text: 'order-service' }))
     assert.ok(view.find({ text: '改动 3' }))
     assert.ok(view.find({ text: '↑2' }))
@@ -239,6 +291,7 @@ describe('panel UI', () => {
 
     const view = await mount(panel, { host })
 
+    await view.press({text:/▸ 关联工作区和分支/})
     assert.ok(view.find({ text: 'gateway-api' }))
     assert.ok(view.find({ text: 'feature_alice_国际支付优化' }))
     assert.ok(view.find({ text: '本地分支 · 未检出' }))
@@ -343,6 +396,7 @@ describe('panel UI', () => {
     // Close auto-group view and manually attach an un-checked-out local branch
     await view.press({ text: '关闭' })
     await view.press({ text: '关联仓' })
+    await view.press({text:/▸ 未检出本地分支/})
     await view.toggle({ label: 'gateway-api · feature_alice_国际支付优化' })
     await view.press({ text: '确认关联（1）' })
     assert.deepEqual(attachInput, {
@@ -355,6 +409,7 @@ describe('panel UI', () => {
     await view.press(batchButtons[0])
     await view.type({ label: '新分支 / Worktree 名称' }, 'feature/promo-v3', { replace: true })
     await view.type({ label: '基础分支（可选）' }, 'main', { replace: true })
+    await view.press({text:/▸ 可选 Git 仓库/})
     await view.toggle({ label: 'order-service' })
     await view.toggle({ label: 'user-web' })
     await view.press({ text: '开始批量创建' })
@@ -372,6 +427,7 @@ describe('panel UI', () => {
         results: [{ projectId: 'p-order', projectName: 'order-service', status: 'creating', ok: false }]
       }]
     })
+    await view.press({text:/▸ 工作区创建结果/})
     assert.ok(view.find({ text: /order-service · 创建中/ }))
     assert.ok(view.find({ text: /git worktree failed/ }))
 
@@ -433,6 +489,7 @@ describe('panel UI', () => {
     await view.press({ text: '恢复' })
     assert.equal(view.find({ text: /当前专注：订单支付改造/ }), null)
 
+    await view.press({text:/▸ 关联工作区和分支/})
     // Jump to first workspace
     const jumpButtons = view.findAll({ type: 'Button', text: '跳转' })
     assert.equal(jumpButtons.length, 2)
@@ -494,6 +551,7 @@ describe('panel UI', () => {
     const option = { label: '一并删除关联 Worktree' }
     const branches = { label: '同时删除对应的本地分支' }
     await view.press(open)
+    await view.press({text:/▸ 待确认工作区/})
     assert.ok(view.find({ text: /order-wt/ }))
     assert.equal(view.find(branches), null)
     await view.toggle(option)
@@ -586,6 +644,7 @@ describe('panel UI', () => {
     await view.press({ text: '新建' })
     await view.type({ label: '需求名称' }, '账务中心升级', { replace: true })
     await view.toggle({ label: '同时批量跨仓建分支' })
+    await view.press({text:/▸ 可选 Git 仓库/})
     assert.ok(view.find({ text: /展开其余 35 个仓库/ }))
     await view.toggle({ label: '同时批量跨仓建分支' })
     await view.press({ text: '创建需求' })
@@ -609,15 +668,18 @@ describe('panel UI', () => {
     const focusInputs: unknown[] = []
     const clearInputs: unknown[] = []
     let botNames = ['QA', 'PM']
+    let paired = false
 
     let snap = buildMockSnapshot()
 
     const host = mockHost({
       requests: {
         'hub.snapshot': () => snap,
-        'bot.list': () => botNames.map(name => ({
-          id: name, name, paused: false, agent: 'codex', specialty: null
-        })),
+        'bot.list': () => [
+          ...botNames.map(name => ({ id: name, name, paused: false, agent: 'codex', specialty: null })),
+          ...(paired ? [{ id: 'remote-qa', name: 'QA', hostId: 'win', hostName: 'example-host',
+            paused: false, agent: 'codex', specialty: null }] : [])
+        ],
         'feature.previewContext': (input) => {
           previewInputs.push(input)
           const includeGit = input.includeGit ?? true
@@ -734,12 +796,13 @@ describe('panel UI', () => {
     for (const label of ['启动方式', '选择智能体', '宿主工作区']) {
       assert.equal(view.find({ label }), null)
     }
-    assert.equal(view.valueOf({ label: '目标 Bot' }), 'PM')
+    assert.equal(view.valueOf({ label: '目标 Bot' }), JSON.stringify([null, 'PM']))
     await view.type({ label: '本次任务说明（可选）' }, '联合调试两仓回调接口', { replace: true })
     await view.press({ text: '交给 Bot' })
     assert.deepEqual(launchInputs, [{
       featureId: 'feat-1',
       botName: 'PM',
+      botId: 'PM',
       agent: 'codex',
       surface: 'bot',
       userPrompt: '联合调试两仓回调接口',
@@ -763,10 +826,15 @@ describe('panel UI', () => {
     assert.deepEqual(focusInputs, [{ featureId: 'feat-1' }, { featureId: 'feat-1' }])
     assert.deepEqual(clearInputs, focusInputs)
 
+    paired = true
     botNames = ['QA', 'Dev']
     await view.press({ text: '跨仓智能体' })
-    assert.equal(view.valueOf({ label: '目标 Bot' }), 'QA')
+    assert.equal(view.valueOf({ label: '目标 Bot' }), JSON.stringify([null, 'QA']))
+    await view.select({ label: '目标 Bot' }, JSON.stringify(['win', 'remote-qa']))
+    assert.ok(view.find({ text: /仅将以下标题和任务说明发送至 example-host/ }))
+    assert.equal(view.find({ label: '带入各仓历史对话摘要' }), null)
     await view.press({ text: '跨仓智能体' })
+    paired = false
     botNames = []
     await view.press({ text: '跨仓智能体' })
     assert.ok(view.find({ text: /请先在 Orca 中创建或启用 Bot/ }))
@@ -930,6 +998,7 @@ describe('panel UI', () => {
     await view.press(view.findAll({ type: 'Button', text: '编辑' })[1])
     assertInlineInsideSecondCard('编辑需求 · 多次改签')
 
+    while (view.find({text:/▸ 关联工作区和分支/})) await view.press({text:/▸ 关联工作区和分支/})
     // 5. Single-repo 「智能体」 inside 2nd card expands inline inside 2nd card
     const agentButtons = view.findAll({ type: 'Button', text: '智能体' })
     assert.equal(agentButtons.length, 2)

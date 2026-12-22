@@ -4,7 +4,11 @@
 
 ![Teal repository branches converge into one feature](assets/cover.png)
 
-Feature Hub is an Orca sidebar plugin for work spanning several Git repositories. Version `0.2.6` groups worktrees and local branches by feature, shows Git and agent status, creates worktrees in background batches with deduplication, and hands cross-repository context directly to an Orca Bot (such as `PM`) in a dedicated chat while keeping per-repo Chat/CLI launches. Focus mode temporarily hides unrelated Git projects and restores their previous visibility when you exit.
+Feature Hub is an Orca sidebar plugin for work spanning several Git repositories. Version `0.2.7` groups worktrees and local branches by feature, shows Git and agent status, creates worktrees in background batches with deduplication, and hands cross-repository context directly to an Orca Bot (such as `PM`) in a dedicated chat while keeping per-repo Chat/CLI launches. Focus mode temporarily hides unrelated Git projects and restores their previous visibility when you exit.
+
+Choose a local or paired host in the Bot selector. Local PM-mac is preferred. For paired hosts the preview shows the feature title and task instructions. Local paths, Git context and chat summaries are excluded. Refocusing opens the chat on its host. If the chat is pending, check the named host, Bot and title before attempting another handoff.
+
+Windows sync is off by default. To enable it on a Mac, create `~/.config/orca-feature-hub/windows-sync.json` with `{"environmentId":"<paired environment ID>","installationId":"<installation ID>","sshAlias":"<trusted SSH alias>"}`, set its mode to `600`, and restart the plugin. Both IDs are available from `orca environment list --json`. Every two minutes the plugin reads the selected Windows inventory and its `local.feature-hub` cards using strict SSH host-key verification. The encrypted cache uses macOS Keychain and the Swift toolchain. Remove the configuration and restart to stop syncing.
 
 For example, a fictional **Unified checkout** feature touches `checkout-web`, `order-service` and `payment-api`. Their `feature/unified-checkout` branches appear together, so you can follow progress and ask one selected agent to analyze their shared context. Merging code remains your responsibility.
 
@@ -15,7 +19,7 @@ Requires **Orca >= 1.4.300**, local Git and readable repository paths. Windows a
 ```sh
 orca plugin install maxichao/orca-feature-hub
 # Optional: pin a published version
-orca plugin install maxichao/orca-feature-hub@v0.2.6
+orca plugin install maxichao/orca-feature-hub@v0.2.7
 ```
 
 Code plugins require consent. The initial command returns `approval_required` (exit 3), the source, requested access and a content fingerprint; it does not install the plugin without approval. Read the access and data-flow sections below. If you agree, use the fingerprint returned for that exact command:
@@ -109,6 +113,7 @@ orca plugin check . --json
 
 There is no build step: Orca loads TypeScript/TSX directly. Test and check execute trusted code locally, outside a sandbox. Check validates the manifest and renders scenarios; it is not a complete TypeScript type check.
 
+- **0.2.7** adds direct paired-host Bot handoffs, opt-in Windows feature and project sync, and independently collapsible workspace groups that start closed.
 - **0.2.6** adds optional cleanup of linked worktrees and merged local branches when deleting a feature, with results for each branch.
 - **0.2.5:** Simplify cross-repository handoffs to dedicated Orca Bot chats (defaulting to `PM`, compact `FH:` chat title prefix, exact `bot chats open --focus` refocus, keeping per-repo Chat/CLI), move batch worktree creation to bounded background jobs with progress & deduplication (avoiding 30s RPC timeouts), add event debouncing and serialized storage writes, keeping all 6 capabilities unchanged.
 - **0.2.4:** MIT license, bilingual documentation, original icon/cover and fictional real-component showcase. Runtime logic, minimum Orca version and permissions remain those of 0.2.3.

@@ -1,3 +1,4 @@
+import type { RemoteSelection, WindowsMirror } from './windows-model'
 // Shared panel <-> worker protocol and domain types for 跨项目需求管家 (local.feature-hub).
 
 export type FeatureStatus = 'in-progress' | 'testing' | 'merging' | 'archived'
@@ -17,6 +18,9 @@ export type FeatureBranchRef = {
 
 export type CrossSurface = AgentSurface | 'bot'
 export type BotInfo = {
+  hostId?: string
+  hostName?: string
+  hostInstallationId?: string
   id: string
   name: string
   agent: string
@@ -32,12 +36,17 @@ export interface FeatureCrossAgent {
   hostWorkspaceName: string
   contextFilePath?: string | null
   surface?: CrossSurface
+  hostId?: string
+  botId?: string
+  pendingChat?: { subject: string; existingIds: string[] }
   botName?: string | null
   chatId?: string | null
   sessionId?: string | null
 }
 
 export type FeatureGroup = {
+  remoteRefs?: RemoteSelection[]
+  windowsBranches?: FeatureBranchRef[]
   id: string
   name: string
   status: FeatureStatus
@@ -166,6 +175,9 @@ export type BatchJob = {
 }
 
 export type DashboardSnapshot = {
+  windows?: WindowsMirror
+  windowsError?: string
+  windowsBindings?: Record<string, FeatureCrossAgent>
   batchJobs?: BatchJob[]
   features: FeatureGroup[]
   workspaces: Record<string, WorkspaceSnapshot>
@@ -266,13 +278,14 @@ export type ClearCrossAgentResult = {
 declare module 'orca' {
   interface PluginRequests {
     'hub.snapshot': {
-      input: { refreshGit?: boolean } | undefined
+      input: { refreshGit?: boolean; syncWindows?: boolean } | undefined
       output: DashboardSnapshot
     }
     'feature.create': {
       input: {
         name: string
         status?: FeatureStatus
+        remoteRefs?: RemoteSelection[]
         notes?: string
         workspaceIds?: string[]
         branchRefs?: FeatureBranchRef[]
@@ -285,6 +298,7 @@ declare module 'orca' {
         id: string
         name?: string
         status?: FeatureStatus
+        remoteRefs?: RemoteSelection[]
         notes?: string
       }
       output: { feature: FeatureGroup; snapshot: DashboardSnapshot }
@@ -383,6 +397,8 @@ declare module 'orca' {
         targetWorkspaceId?: string
         agent: string
         surface?: CrossSurface
+        hostId?: string
+        botId?: string
         botName?: string
         userPrompt?: string
         includeGit?: boolean

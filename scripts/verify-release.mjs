@@ -5,11 +5,11 @@ import { dirname, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 
 const manifest = JSON.parse(await readFile('orca-plugin.json', 'utf8'))
-const previous = JSON.parse(execFileSync('git', ['show', 'v0.2.3:orca-plugin.json'], { encoding: 'utf8' }))
+const previous = JSON.parse(execFileSync('git', ['show', 'v0.2.6:orca-plugin.json'], { encoding: 'utf8' }))
 for (const key of ['id', 'engines', 'execution', 'pluginApi', 'main', 'contributes', 'capabilities']) {
   assert.deepEqual(manifest[key], previous[key], `Changed runtime manifest field: ${key}`)
 }
-assert.equal(manifest.version, '0.2.4')
+assert.equal(manifest.version, '0.2.7')
 assert.equal(manifest.license, 'MIT')
 assert.ok(!Object.hasOwn(manifest, 'publisher'))
 assert.ok((await readFile('LICENSE', 'utf8')).includes('Copyright (c) 2026 maxichao'))
@@ -44,11 +44,7 @@ for (const [file, width, height, limit] of images) {
   }
   console.log(`${file}: ${width}x${height}, ${data.length} bytes, no text/EXIF metadata`)
 }
-const runtimeFiles = ['src/context.ts', 'src/git.ts', 'src/panel.tsx', 'src/protocol.ts', 'src/store.ts', 'src/worker.ts']
-for (const file of runtimeFiles) {
-  const old = execFileSync('git', ['show', `v0.2.3:${file}`])
-  const current = await readFile(file)
-  // Working checkouts may use CRLF; compare canonical text.
-  assert.equal(current.toString().replace(/\r\n/g, '\n'), old.toString().replace(/\r\n/g, '\n'), `Runtime changed: ${file}`)
+for (const file of ['README.md', 'README.en.md']) {
+  assert.ok((await readFile(file, 'utf8')).includes('orca-feature-hub@v' + manifest.version))
 }
-console.log(`${linkCount} local documentation links passed; runtime sources, minimum host version and permissions unchanged`)
+console.log(`${linkCount} local documentation links passed; install references, minimum host version and permissions verified`)

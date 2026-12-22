@@ -1251,6 +1251,66 @@ describe('worker integration', () => {
     }
   })
 
+  test('paired handoff pins host and bot, omits local context and recovers without resending', async () => {
+    const host = mockHost({ results: {
+      'project.list': () => ({ projects: [], truncated: false }),
+      'workspace.list': () => ({ workspaces: [], truncated: false }),
+      'agents.list': () => ({ agents: [] }), 'statusBar.update': () => ({ ok: true })
+    } })
+    const worker = await mountWorker(main, { host })
+    const remote = { id: 'win-pm', name: 'PM', paused: false, server: { on: 'pilot' } }
+    const calls: string[][] = []
+    let reachable = true
+    let hasNew = false
+    let ambiguous = false
+    setOrcaCliExecutor(async args => {
+      calls.push([...args])
+      if (args[0] === 'environment') return JSON.stringify({ result: { environments: [{ id: 'win', name: 'pilot' }] } })
+      if (args[1] === 'list') return JSON.stringify({ result: { bots: [
+        { id: 'mac-pm', name: 'PM' }, ...(reachable ? [remote] : [])
+      ] } })
+      if (args[1] === 'chats') {
+        assert.ok(args.includes('win-pm') && args.includes('win'))
+        if (args[2] === 'open') return '{"ok":true}'
+        const chats = [{ id: 'old', title: 'FH: Requirement' }]
+        if (hasNew) chats.push({ id: 'new', title: 'an agent on Mac: Requirement' })
+        if (ambiguous) chats.push({ id: 'another', title: 'FH: Requirement' })
+        return JSON.stringify({ result: { chats } })
+      }
+      assert.equal(args[1], 'send')
+      return '{"ok":true}'
+    })
+    try {
+      const { feature } = await worker.request('feature.create', { name: 'Requirement', workspaceIds: [] })
+      const input = { featureId: feature.id, hostId: 'win', botId: 'win-pm', botName: 'PM', surface: 'bot' as const,
+        agent: 'codex', userPrompt: 'Only this text', targetWorkspaceId: '/private/local', includeConversations: true }
+      reachable = false
+      await assert.rejects(worker.request('feature.launchCrossAgent', input))
+      reachable = true
+      remote.paused = true
+      await assert.rejects(worker.request('feature.launchCrossAgent', input))
+      remote.paused = false
+      await assert.rejects(worker.request('feature.launchCrossAgent', { ...input, botId: 'mac-pm' }))
+      const result = await worker.request('feature.launchCrossAgent', input)
+      assert.equal(result.crossAgent.chatId, null)
+      assert.equal(result.crossAgent.workspaceId, '')
+      assert.equal(result.contextFilePath, null)
+      await assert.rejects(worker.request('feature.launchCrossAgent', input))
+      hasNew = ambiguous = true
+      await assert.rejects(worker.request('feature.focusCrossAgent', { featureId: feature.id }))
+      ambiguous = false
+      await worker.request('feature.focusCrossAgent', { featureId: feature.id })
+      const sends = calls.filter(args => args[1] === 'send')
+      assert.equal(sends.length, 1)
+      assert.deepEqual(sends[0].slice(sends[0].indexOf('--on')), ['--on', 'win', '--to', 'bot:win-pm',
+        '--chat', 'new', '--type', 'handoff', '--subject', 'Requirement', '--body', 'Only this text', '--json'])
+      assert.deepEqual(calls.at(-1), ['bot', 'chats', 'open', 'new', '--bot', 'win-pm', '--environment', 'win', '--focus', '--json'])
+    } finally {
+      setOrcaCliExecutor(null)
+      await worker.deactivate()
+    }
+  })
+
   test('batch cross-repo worktree creation handles partial failures and attaches succeeded workspaces', async () => {
     const projects = createFixtureProjects()
     const workspaces = createFixtureWorkspaces()

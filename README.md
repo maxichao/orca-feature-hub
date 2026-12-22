@@ -4,7 +4,11 @@
 
 ![Feature Hub：多仓分支汇合成一个需求](assets/cover.png)
 
-面向多仓库微服务开发场景的 Orca 右侧栏插件（当前版本 `v0.2.6`）：按 **需求（Feature）** 维度聚合跨仓 Git Worktree 与本地特性分支，提供自动归组、Git 与智能体实时状态监控、**跨仓 Bot 编排交接（默认 PM Bot、独立需求对话与一键精准切回）**、单仓 Chat / CLI 双模式拉起、一键跳转 / 安全切分支 / 建独立 Worktree、后台并发跨仓批量建分支，以及隐藏无关仓库的左侧栏专注模式。
+面向多仓库微服务开发场景的 Orca 右侧栏插件（当前版本 `v0.2.7`）：按 **需求（Feature）** 维度聚合跨仓 Git Worktree 与本地特性分支，提供自动归组、Git 与智能体实时状态监控、**跨仓 Bot 编排交接（默认 PM Bot、独立需求对话与一键精准切回）**、单仓 Chat / CLI 双模式拉起、一键跳转 / 安全切分支 / 建独立 Worktree、后台并发跨仓批量建分支，以及隐藏无关仓库的左侧栏专注模式。
+
+交给 Bot 时可选择本机或已配对主机。本机优先选择 PM-mac。远程预览显示即将发送的需求标题和任务说明，不自动附带本地路径、Git 或对话摘要。切回远程会话会在目标主机打开；如未找到会话，请按主机、Bot 和标题查找，避免重复投递。
+
+Windows 同步默认关闭。如需在 Mac 上启用，在 `~/.config/orca-feature-hub/windows-sync.json` 中填写 `{"environmentId":"<配对 ID>","installationId":"<安装 ID>","sshAlias":"<已验证的 SSH 别名>"}`，设置文件权限为 `600` 并重启插件。两个 ID 来自本机 `orca environment list --json`。插件仅查询指定的 Windows 配对端，使用严格 SSH 主机密钥校验读取其 `local.feature-hub` 需求，每两分钟刷新一次。加密缓存使用 Mac 钥匙串及 Swift 工具链。移除配置并重启即可停止同步。
 
 例如，一个“统一结账”需求同时修改 `checkout-web`、`order-service` 和 `payment-api`：用相同的 `feature/unified-checkout` 分支串起三个仓库，集中查看每仓状态，按需将跨仓上下文交给所选智能体。插件不会替你完成代码合并。
 
@@ -65,7 +69,7 @@ orca plugin install maxichao/orca-feature-hub
 指定某个版本标签或分支（可选）：
 
 ```sh
-orca plugin install maxichao/orca-feature-hub@v0.2.6
+orca plugin install maxichao/orca-feature-hub@v0.2.7
 ```
 
 ### 2. 从私有 GitHub 仓库安装
@@ -170,6 +174,7 @@ orca plugin check . --json
 
 ## 版本说明
 
+- `0.2.7`：支持向配对主机 Bot 直接交接、可选的 Windows 需求及项目同步，以及默认收起的独立工作区分组。
 - `0.2.6`：删除需求时可选择清理关联工作树及已合并的本地分支，并逐项查看分支处理结果。
 - `0.2.5`：跨仓交接精简为纯 Bot 编排（默认自动选 `PM`，`--from FH` 短前缀标题，`bot chats open --focus` 精准切回，保留单仓 Chat/CLI）；批量建分支改为后台有界并发 + 实时进度 + 幂等防重（彻底解决 30s RPC 超时与重复建 `-2`）；增加事件刷新防抖与 Storage 串行写队列；保持 6 项权限不变。
 - `0.2.4`：MIT 开源材料、双语说明、原创图标/封面和脱敏真实组件展示；保留 `0.2.3` 功能、最低版本及六项权限，运行时逻辑未变。

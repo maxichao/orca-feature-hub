@@ -139,6 +139,44 @@ function buildMockSnapshot(overrides: Partial<DashboardSnapshot> = {}): Dashboar
 }
 
 describe('panel UI', () => {
+  test('groups Windows cards independently and keeps the selected tab through snapshot updates', async () => {
+    const base = { notes: '', workspaceIds: [], branchRefs: [] }
+    const legacy = { ...base, id: 'legacy', name: '旧卡片', notes: '正文提到已归档' }
+    const windows: NonNullable<DashboardSnapshot['windows']> = {
+      hostId: 'demo', installationId: 'demo-install', updatedAt: 1, projects: [], workspaces: [],
+      cards: [
+        { ...base, id: 'review', name: '同步测试', status: 'testing' },
+        // Older snapshots can omit the status required by the current wire type.
+        legacy as typeof windows.cards[number],
+        { ...base, id: 'old', name: '同步历史', status: 'archived' }
+      ]
+    }
+    const snapshot = buildMockSnapshot({ windows })
+    const view = await mount(panel, { host: mockHost({ requests: { 'hub.snapshot': () => snapshot } }) })
+    const group = { label: 'Windows 需求状态分组' }
+    await view.press({ text: '▸ Windows 同步需求（3）' })
+    assert.equal(view.valueOf(group), 'active')
+    assert.ok(view.find({ type: 'Tab', label: '进行中 (2)' }))
+    assert.ok(view.find({ text: '同步测试' }))
+    assert.ok(view.find({ text: '旧卡片' }))
+    assert.equal(view.find({ text: '同步历史' }), null)
+    await view.select(group, 'archived')
+    assert.ok(view.find({ text: '同步历史' }))
+    assert.equal(view.find({ text: '同步测试' }), null)
+    assert.ok(view.find({ text: '订单支付改造' }))
+    await view.select({ label: '需求状态分组' }, 'archived')
+    await view.post('hub.updated', { ...snapshot, windows: { ...windows, cards: [windows.cards[0]] } })
+    assert.equal(view.valueOf(group), 'archived')
+    assert.ok(view.find({ type: 'Tab', label: '已归档 (0)' }))
+    assert.ok(view.find({ text: '暂无已归档的 Windows 需求' }))
+    await view.select(group, 'active')
+    assert.ok(view.find({ text: '历史归档需求' }))
+    await view.type({ label: '搜索需求或仓库' }, '无对应条目')
+    assert.ok(view.find({ text: '没有匹配的 Windows 需求' }))
+    assert.deepEqual(view.errors, [])
+    await view.unmount()
+  })
+
   test('searches Windows projects without worktrees and previews only the matching paired host', async () => {
     const snapshot = buildMockSnapshot({windows:{hostId:'pilot',installationId:'i',updatedAt:1,projects:[
       {id:'empty',name:'Windows-only'}],workspaces:[],cards:[{id:'feat-1',name:'Source',status:'testing',

@@ -108,6 +108,7 @@ const loadingAtom = atom<boolean>('hub.loading', true)
 const busyAtom = atom<boolean>('hub.busy', false)
 const legacyProjectSelection = atom<Record<string,string>>('hub.legacyProjectSelection', {})
 const searchAtom = atom<string>('hub.search', '')
+const windowsTabAtom = atom<'active' | 'archived'>('hub.windowsTab', 'active')
 const tabAtom = atom<'active' | 'archived'>('hub.tab', 'active', { persist: 'plugin' })
 const activeViewAtom = atom<ActiveView>('hub.activeView', { kind: 'none' }, { persist: 'plugin' })
 const creatingAtom = atom('hub.creating', false)
@@ -2614,23 +2615,38 @@ export default function Panel() {
       {snapshot?.windows ? <Box border padding="xs" gap="xs">
         <Text weight="semibold">{`Windows · ${snapshot.windows.cards.length} 需求 · ${snapshot.windows.projects.length} 项目 · ${snapshot.windows.workspaces.length} 工作区`}</Text>
         <Text size="xs">{['清单', snapshot.windows.inventoryAt ? new Date(snapshot.windows.inventoryAt).toLocaleString() : '尚未同步', '需求', snapshot.windows.cardsAt ? new Date(snapshot.windows.cardsAt).toLocaleString() : '尚未同步'].join(' · ')}</Text>
-        {listGroup(['windows',snapshot.windows.hostId], 'Windows 同步需求', snapshot.windows.cards.length, () => <Stack gap="xs">{mirrorFeatures(snapshot.windows).filter(f => !search || [f.name,f.notes,...selectedLines(f.remoteRefs || [],snapshot.windows)].join(' ').toLowerCase().includes(search.toLowerCase())).map(f =>
-          <Box key={f.id} border padding="xs"><Row gap="xs" wrap><Text weight="semibold">{f.name}</Text><Badge>{locationLabel(f,snapshot)}</Badge><Text size="xs" muted>{statusMeta(f.status).label}</Text></Row>
-            <Button size="xs" variant="ghost" onPress={() => openEditFeatureView(f)}>编辑开发位置</Button>
-            {activeView.kind === 'edit-feature' && activeView.featureId === f.id ? <Stack gap="xs">{renderLocation(busy)}{renderMappingRepairs(snapshot,f)}
-              <Row gap="xs" wrap><Button size="xs" onPress={closeActiveView}>取消</Button><Button size="xs" disabled={busy || !read(formLocation)} onPress={() => handleEditFeatureSubmit(f.id)}>保存开发位置</Button></Row></Stack> : null}
-            {f.notes ? <Text size="xs">{f.notes}</Text> : null}
-            {listGroup(['windows-card',f.id], 'Windows 关联项目、工作区和分支',
-              (f.remoteRefs?.length || 0) + (f.windowsBranches?.length || 0), () => <Text size="xs">{
-                [...windowsLabels(f.remoteRefs || [],snapshot.windows), ...(f.windowsBranches || []).map(b =>
-                  (snapshot.windows?.projects.find(p => p.id === b.projectId)?.name || '已离线项目') + ' · ' + b.branch)].join('\n') || '暂无关联'
-              }</Text>)}
-            {snapshot.windowsBindings?.[f.id] ? <Button size="xs" onPress={() => handleFocusCrossAgent(f.id)}>切回已绑定会话</Button> :
-              <Button size="xs" onPress={() => toggleCrossAgentDrawer(f.id)}>{f.developmentLocation === 'mac' ? '预览 Mac 交接' : scopeFor(f.id)?.protectedScope ? '预览项目交接' : '预览 Windows 交接'}</Button>}
-            {snapshot.windowsBindings?.[f.id] ? <Button size="xs" onPress={() => handleClearCrossAgent(f.id)}>解绑并重新选择范围</Button> : null}
-            {scopeFor(f.id)?.ids.map(id => <Button key={id} size="xs" onPress={() => runAction(() => plugin.request('workspace.open',{featureId:f.id,workspaceId:id}))}>{'打开 Mac 工作区 · ' + snapshot.workspaces[id].path}</Button>)}
-            {read(crossAgentDrawerFeatureIdAtom) === f.id ? renderCrossAgentDrawer(f,busy) : null}
-          </Box>)}</Stack>)}
+        {listGroup(['windows',snapshot.windows.hostId], 'Windows 同步需求', snapshot.windows.cards.length, () => {
+          const features = mirrorFeatures(snapshot.windows)
+          const renderTab = (value: 'active' | 'archived', label: string) => {
+            const group = features.filter(f => (f.status === 'archived') === (value === 'archived'))
+            const visible = group.filter(f => !search || [f.name, f.notes, ...selectedLines(f.remoteRefs || [], snapshot.windows)].join(' ').toLowerCase().includes(search.toLowerCase()))
+            return <Tab value={value} label={`${label} (${group.length})`}>
+              <Stack gap="xs">{visible.length ? visible.map(f =>
+                <Box key={f.id} border padding="xs"><Row gap="xs" wrap><Text weight="semibold">{f.name}</Text><Badge>{locationLabel(f,snapshot)}</Badge><Text size="xs" muted>{statusMeta(f.status)?.label || '状态未知'}</Text></Row>
+                  <Button size="xs" variant="ghost" onPress={() => openEditFeatureView(f)}>编辑开发位置</Button>
+                  {activeView.kind === 'edit-feature' && activeView.featureId === f.id ? <Stack gap="xs">{renderLocation(busy)}{renderMappingRepairs(snapshot,f)}
+                    <Row gap="xs" wrap><Button size="xs" onPress={closeActiveView}>取消</Button><Button size="xs" disabled={busy || !read(formLocation)} onPress={() => handleEditFeatureSubmit(f.id)}>保存开发位置</Button></Row></Stack> : null}
+                  {f.notes ? <Text size="xs">{f.notes}</Text> : null}
+                  {listGroup(['windows-card',f.id], 'Windows 关联项目、工作区和分支',
+                    (f.remoteRefs?.length || 0) + (f.windowsBranches?.length || 0), () => <Text size="xs">{
+                      [...windowsLabels(f.remoteRefs || [],snapshot.windows), ...(f.windowsBranches || []).map(b =>
+                        (snapshot.windows?.projects.find(p => p.id === b.projectId)?.name || '已离线项目') + ' · ' + b.branch)].join('\n') || '暂无关联'
+                    }</Text>)}
+                  {snapshot.windowsBindings?.[f.id] ? <Button size="xs" onPress={() => handleFocusCrossAgent(f.id)}>切回已绑定会话</Button> :
+                    <Button size="xs" onPress={() => toggleCrossAgentDrawer(f.id)}>{f.developmentLocation === 'mac' ? '预览 Mac 交接' : scopeFor(f.id)?.protectedScope ? '预览项目交接' : '预览 Windows 交接'}</Button>}
+                  {snapshot.windowsBindings?.[f.id] ? <Button size="xs" onPress={() => handleClearCrossAgent(f.id)}>解绑并重新选择范围</Button> : null}
+                  {scopeFor(f.id)?.ids.map(id => <Button key={id} size="xs" onPress={() => runAction(() => plugin.request('workspace.open',{featureId:f.id,workspaceId:id}))}>{'打开 Mac 工作区 · ' + snapshot.workspaces[id].path}</Button>)}
+                  {read(crossAgentDrawerFeatureIdAtom) === f.id ? renderCrossAgentDrawer(f,busy) : null}
+                </Box>
+              ) : <Text size="xs" muted>{search ? '没有匹配的 Windows 需求' : `暂无${label}的 Windows 需求`}</Text>}</Stack>
+            </Tab>
+          }
+          return <Tabs label="Windows 需求状态分组" value={read(windowsTabAtom)}
+            onChange={value => set(windowsTabAtom, value === 'archived' ? 'archived' : 'active')}>
+            {renderTab('active', '进行中')}
+            {renderTab('archived', '已归档')}
+          </Tabs>
+        })}
       </Box> : null}
 
       <Row justify="between" align="center" gap="xs" wrap>

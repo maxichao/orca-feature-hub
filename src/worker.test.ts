@@ -1251,64 +1251,157 @@ describe('worker integration', () => {
     }
   })
 
-  test('paired handoff pins host and bot, omits local context and recovers without resending', async () => {
+  test('paired handoffs preserve evidence across restarts without retrying or guessing from titles', async () => {
     const host = mockHost({ results: {
       'project.list': () => ({ projects: [], truncated: false }),
       'workspace.list': () => ({ workspaces: [], truncated: false }),
       'agents.list': () => ({ agents: [] }), 'statusBar.update': () => ({ ok: true })
     } })
-    const worker = await mountWorker(main, { host })
+    const env: NodeJS.ProcessEnv = {}
+    const module = { default: (api: Parameters<typeof main.activateWorker>[0]) => main.activateWorker(api, windowsSync, env) }
+    let worker = await mountWorker(module, { host })
     const remote = { id: 'win-pm', name: 'PM', paused: false, server: { on: 'pilot' } }
     const calls: string[][] = []
     let reachable = true
-    let hasNew = false
-    let ambiguous = false
+    let installationId = 'installation'
+    const requestId = '12345678-abcd-4000-8000-123456789abc'
+    const delivered = { server: 'pilot', message: { id: 'msg_abc', to: 'bot:win-pm' } }
+    let receipt: Record<string, unknown> = { requestId, state: 'absent' }
+    let output: unknown = null
+    const chats = [{ id: 'old', title: 'FH: Requirement' }]
     setOrcaCliExecutor(async args => {
       calls.push([...args])
-      if (args[0] === 'environment') return JSON.stringify({ result: { environments: [{ id: 'win', name: 'pilot' }] } })
+      if (args[0] === 'environment') return JSON.stringify({ result: { environments: [{ id: 'win', name: 'pilot', installationId }] } })
       if (args[1] === 'list') return JSON.stringify({ result: { bots: [
         { id: 'mac-pm', name: 'PM' }, ...(reachable ? [remote] : [])
       ] } })
-      if (args[1] === 'chats') {
-        assert.ok(args.includes('win-pm') && args.includes('win'))
-        if (args[2] === 'open') return '{"ok":true}'
-        const chats = [{ id: 'old', title: 'FH: Requirement' }]
-        if (hasNew) chats.push({ id: 'new', title: 'an agent on Mac: Requirement' })
-        if (ambiguous) chats.push({ id: 'another', title: 'FH: Requirement' })
-        return JSON.stringify({ result: { chats } })
-      }
-      assert.equal(args[1], 'send')
-      return '{"ok":true}'
+      if (args[1] === 'chats') return JSON.stringify({ ok: true, result: { chats } })
+      if (args[1] === 'request-show') return JSON.stringify({ ok: true, result: receipt })
+      if (output instanceof Error) throw output
+      return typeof output === 'string' ? output : JSON.stringify(output)
+    })
+    const input = { hostId: 'win', botId: 'win-pm', botName: 'PM', surface: 'bot' as const,
+      agent: 'codex', userPrompt: 'Only this text', targetWorkspaceId: '/private/local', includeConversations: true }
+    const create = async () => {
+      const { feature } = await worker.request('feature.create', { name: 'Requirement', workspaceIds: [] })
+      return { ...input, featureId: feature.id }
+    }
+    const error = (code: string, data: object) => Object.assign(Error('private error'), {
+      code: 1, stderr: 'private command', stdout: JSON.stringify({ ok: false, error: { code, message: 'private body', data } })
     })
     try {
-      const { feature } = await worker.request('feature.create', { name: 'Requirement', workspaceIds: [] })
-      const input = { featureId: feature.id, hostId: 'win', botId: 'win-pm', botName: 'PM', surface: 'bot' as const,
-        agent: 'codex', userPrompt: 'Only this text', targetWorkspaceId: '/private/local', includeConversations: true }
+      const first = await create()
       reachable = false
-      await assert.rejects(worker.request('feature.launchCrossAgent', input))
+      await assert.rejects(worker.request('feature.launchCrossAgent', first))
       reachable = true
       remote.paused = true
-      await assert.rejects(worker.request('feature.launchCrossAgent', input))
+      await assert.rejects(worker.request('feature.launchCrossAgent', first))
       remote.paused = false
-      await assert.rejects(worker.request('feature.launchCrossAgent', { ...input, botId: 'mac-pm' }))
-      const result = await worker.request('feature.launchCrossAgent', input)
+      await assert.rejects(worker.request('feature.launchCrossAgent', { ...first, botId: 'mac-pm' }))
+      await assert.rejects(worker.request('feature.launchCrossAgent', first), /未发出/)
+      assert.equal(calls.filter(a => a[1] === 'send').length, 0)
+      env.ORCA_AGENT_SESSION_ID = 'fixture-private-caller'
+      output = error('runtime_timeout', { orchestrationRequestId: requestId, recovery: { disposition: 'outcome_unknown' } })
+      const [result] = await Promise.all([
+        worker.request('feature.launchCrossAgent', first),
+        assert.rejects(worker.request('feature.launchCrossAgent', first))
+      ])
+      assert.equal(result.crossAgent.handoff?.state, 'unknown')
+      assert.equal(result.crossAgent.handoff?.requestId, requestId)
+      assert.equal(result.crossAgent.handoff?.code, 'runtime_timeout')
       assert.equal(result.crossAgent.chatId, null)
-      assert.equal(result.crossAgent.workspaceId, '')
       assert.equal(result.contextFilePath, null)
-      await assert.rejects(worker.request('feature.launchCrossAgent', input))
-      hasNew = ambiguous = true
-      await assert.rejects(worker.request('feature.focusCrossAgent', { featureId: feature.id }))
-      ambiguous = false
-      await worker.request('feature.focusCrossAgent', { featureId: feature.id })
-      const sends = calls.filter(args => args[1] === 'send')
-      assert.equal(sends.length, 1)
-      assert.deepEqual(sends[0].slice(sends[0].indexOf('--on')), ['--on', 'win', '--to', 'bot:win-pm',
-        '--chat', 'new', '--type', 'handoff', '--subject', 'Requirement', '--body', 'Only this text', '--json'])
-      assert.deepEqual(calls.at(-1), ['bot', 'chats', 'open', 'new', '--bot', 'win-pm', '--environment', 'win', '--focus', '--json'])
+      assert.deepEqual(calls.filter(a => a[1] === 'send'), [['orchestration', 'send', '--on', 'win', '--to', 'bot:win-pm',
+        '--chat', 'new', '--type', 'handoff', '--subject', 'Requirement', '--body', 'Only this text', '--full', '--json']])
+      await worker.deactivate()
+      worker = await mountWorker(module, { host })
+      const key = { featureId: first.featureId }
+      const verify = () => worker.request('feature.verifyHandoff', key)
+      const before = JSON.stringify(host.data().storage)
+      assert.doesNotMatch(before, /private|Only this text/)
+      await assert.rejects(worker.request('feature.launchCrossAgent', first))
+      await assert.rejects(worker.request('feature.clearCrossAgent', key))
+      await assert.rejects(worker.request('feature.focusCrossAgent', key))
+      env.ORCA_AGENT_SESSION_ID = 'other'
+      assert.match((await verify()).message, /身份/)
+      env.ORCA_AGENT_SESSION_ID = 'fixture-private-caller'
+      installationId = 'other'
+      assert.match((await verify()).message, /安装/)
+      installationId = 'installation'
+      assert.equal(calls.filter(a => a[1] === 'request-show').length, 0)
+      assert.equal((await verify()).state, 'unknown')
+      assert.deepEqual(calls.at(-2), ['orchestration', 'request-show', '--request', requestId, '--environment', 'local', '--json'])
+      assert.deepEqual(calls.at(-1), ['bot', 'chats', '--bot', 'win-pm', '--environment', 'win', '--json'])
+      chats.push({ id: 'new', title: 'FH: Requirement' })
+      receipt = { requestId, state: 'pending', method: 'orchestration.send' }
+      assert.equal((await verify()).state, 'unknown')
+      receipt = { ...receipt, state: 'completed', receipt: { ...delivered, server: 'other' } }
+      assert.equal((await verify()).state, 'unknown')
+      receipt.receipt = { ...delivered, message: { id: 'msg_abc', to: 'bot:other' } }
+      assert.equal((await verify()).state, 'unknown')
+      receipt.receipt = delivered
+      receipt.method = 'orchestration.reply'
+      assert.equal((await verify()).state, 'unknown')
+      receipt.method = 'orchestration.send'
+      receipt.requestId = 'different'
+      assert.equal((await verify()).state, 'unknown')
+      receipt.requestId = requestId
+      assert.equal((await verify()).state, 'delivered')
+      assert.equal(JSON.stringify(host.data().storage), before)
+      assert.equal(calls.filter(a => a[1] === 'send').length, 1)
+      assert.ok(!calls.some(a => a.includes('open') || a.includes('--retry-request')))
+
+      for (const [response, state] of [
+        [error('invalid_argument', { effectsApplied: false }), 'rejected'],
+        [error('runtime_unavailable', { recovery: { disposition: 'not_sent' } }), 'rejected'],
+        [error('delivery_in_progress', { effectsApplied: false }), 'unknown'],
+        [error('not a code: private', { orchestrationRequestId: 'private body' }), 'unknown'],
+        [error('runtime_timeout', { requestSent: false }), 'rejected'],
+        [Object.assign(Error('private'), { killed: true }), 'unknown'],
+        ['private non-json', 'unknown'], [{ ok: true }, 'unknown'],
+        [{ ok: true, result: { messageId: 'msg_abc' } }, 'accepted'],
+        [{ ok: true, result: { ...delivered, warnings: [{ code: 'recipient_delivery_held' }] } }, 'accepted'],
+        [{ ok: true, result: delivered }, 'delivered']
+      ] as const) {
+        output = response
+        const command = await create()
+        const launched = await worker.request('feature.launchCrossAgent', command)
+        assert.equal(launched.crossAgent.handoff?.state, state)
+        assert.doesNotMatch(JSON.stringify(launched.crossAgent), /private|Only this text/)
+        if (state === 'rejected') await worker.request('feature.clearCrossAgent', { featureId: command.featureId })
+      }
     } finally {
       setOrcaCliExecutor(null)
       await worker.deactivate()
     }
+  })
+
+  test('legacy paired pending chat stays locked even with one new matching title', async () => {
+    const host = mockHost({ storage: { [STORAGE_KEY]: { version: 1, focus: null, features: [{
+      id: 'legacy', name: 'Requirement', workspaceIds: [], crossAgent: {
+        surface: 'bot', hostId: 'win', botId: 'win-pm', botName: 'PM', hostWorkspaceName: 'pilot',
+        agent: 'codex', workspaceId: '', terminalId: null, launchedAt: 1, chatId: null,
+        pendingChat: { subject: 'Requirement', existingIds: [] }
+      }
+    }] } }, results: {
+      'project.list': () => ({ projects: [], truncated: false }), 'workspace.list': () => ({ workspaces: [], truncated: false }),
+      'agents.list': () => ({ agents: [] }), 'statusBar.update': () => ({ ok: true })
+    } })
+    const calls: string[][] = []
+    setOrcaCliExecutor(async args => {
+      calls.push([...args])
+      return JSON.stringify({ result: { bots: [{ id: 'win-pm', name: 'PM', server: { on: 'win' } }],
+        environments: [{ id: 'win', name: 'pilot', installationId: 'test' }], chats: [{ id: 'new', title: 'FH: Requirement' }] } })
+    })
+    const worker = await mountWorker(main, { host })
+    try {
+      const key = { featureId: 'legacy' }
+      assert.equal((await worker.request('feature.verifyHandoff', key)).state, 'unknown')
+      await assert.rejects(worker.request('feature.focusCrossAgent', key))
+      await assert.rejects(worker.request('feature.clearCrossAgent', key))
+      await assert.rejects(worker.request('feature.launchCrossAgent', { ...key, agent: 'codex', surface: 'bot', botName: 'PM' }))
+      assert.ok(!calls.some(a => a.includes('open') || a[0] === 'orchestration'))
+    } finally { setOrcaCliExecutor(null); await worker.deactivate() }
   })
 
   test('batch cross-repo worktree creation handles partial failures and attaches succeeded workspaces', async () => {
@@ -2939,7 +3032,7 @@ test('switching machines retains bindings and sends only the selected Windows in
     'workspace.list': () => ({workspaces:createFixtureWorkspaces(),truncated:false}),
     'agents.list': () => ({agents:[]}), 'statusBar.update': () => ({ok:true})
   }})
-  const module = {default:(api:Parameters<typeof main.activateWorker>[0]) => main.activateWorker(api,(storage,command,collect) => windowsSync(storage,command,collect,async (_,text) => text))}
+  const module = {default:(api:Parameters<typeof main.activateWorker>[0]) => main.activateWorker(api,(storage,command,collect) => windowsSync(storage,command,collect,async (_,text) => text), { ORCA_TERMINAL_HANDLE: 'term_fixture' })}
   const worker = await mountWorker(module,{host})
   const sends: string[][] = []
   let reachable = true
@@ -2983,7 +3076,7 @@ test('feature-level location survives restart, covers later projects, isolates s
     'agents.list':() => ({agents:[]}), 'statusBar.update':() => ({ok:true})
   }})
   const module = {default:(api:Parameters<typeof main.activateWorker>[0]) => main.activateWorker(api,
-    (storage,command,collect) => windowsSync(storage,command,collect,async (_,text) => text))}
+    (storage,command,collect) => windowsSync(storage,command,collect,async (_,text) => text), { ORCA_TERMINAL_HANDLE: 'term_fixture' })}
   let worker = await mountWorker(module,{host})
   const sends:string[][] = []
   setOrcaCliExecutor(async args => {

@@ -28,6 +28,15 @@ export type BotInfo = {
   specialty: string | null
 }
 
+export type RemoteHandoff = {
+  state: 'unknown' | 'rejected' | 'accepted' | 'delivered'
+  callerHash: string
+  installationId: string
+  requestId?: string
+  messageId?: string
+  code?: string
+}
+
 export interface FeatureCrossAgent {
   workspaceId: string
   terminalId: string | null
@@ -41,6 +50,7 @@ export interface FeatureCrossAgent {
   projectKey?: string
   approvedScope?: string
   pendingChat?: { subject: string; existingIds: string[] }
+  handoff?: RemoteHandoff
   botName?: string | null
   chatId?: string | null
   sessionId?: string | null
@@ -425,6 +435,10 @@ declare module 'orca' {
         includeConversations?: boolean
       }
       output: LaunchCrossAgentResult
+    }
+    'feature.verifyHandoff': {
+      input: { featureId: string }
+      output: { state: RemoteHandoff['state']; message: string }
     }
     'feature.focusCrossAgent': {
       input: { featureId: string; projectKey?: string }

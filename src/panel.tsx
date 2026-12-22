@@ -46,6 +46,7 @@ import type {
   FeatureBranchRef,
   FeatureContextPreview,
   FeatureGroup,
+  FeatureCrossAgent,
   FeatureStatus,
   LocalBranchSnapshot,
   ProjectSnapshot,
@@ -526,10 +527,26 @@ async function handleLaunchCrossAgentSubmit(featureId: string): Promise<void> {
     set(snapshotAtom, res.snapshot)
     closeCrossAgentDrawer()
     set(feedbackAtom, {
-      tone: res.crossAgent.chatId ? 'success' : 'warning',
+      tone: res.crossAgent.handoff?.state === 'rejected' ? 'danger' :
+        res.crossAgent.chatId || res.crossAgent.handoff?.state === 'delivered' ? 'success' : 'warning',
       title: res.message || `已交给 Bot · ${bot.name}`
     })
   }
+}
+
+function handoffActions(id: string, binding: FeatureCrossAgent, busy: boolean) {
+  const state = binding.handoff?.state ?? 'unknown'
+  const label = { unknown: '送达待核验', rejected: '已拒绝，未发出', accepted: '已受理，送达待核验', delivered: '已确认送达' }[state]
+  return <Row gap="xs" wrap>
+    <Text size="xs">{[label, binding.botName, binding.handoff?.code].filter(Boolean).join(' · ')}</Text>
+    <Button size="xs" disabled={busy} onPress={async () => {
+      const result = await runAction(() => plugin.request('feature.verifyHandoff', { featureId: id }))
+      if (result) set(feedbackAtom, { tone: result.state === 'delivered' ? 'success' : 'warning', title: result.message })
+    }}>只读核验交接</Button>
+    {state === 'rejected' || state === 'delivered'
+      ? <Button size="xs" disabled={busy} onPress={() => handleClearCrossAgent(id)}>手动解绑</Button>
+      : <Text size="xs" tone="warning">请核对目标收件记录，请勿重复发送</Text>}
+  </Row>
 }
 
 async function handleFocusCrossAgent(featureId: string): Promise<void> {
@@ -2245,7 +2262,7 @@ function renderFeatureCard(
         </Box>
       ))}
 
-      {feature.crossAgent ? (
+      {feature.crossAgent?.hostId && !feature.crossAgent.chatId ? handoffActions(feature.id, feature.crossAgent, busy) : feature.crossAgent ? (
         <Box border="accent" radius="sm" padding="xs" background="muted">
           <Row justify="between" align="center" gap="xs" wrap>
             <Row gap="xs" align="center" wrap>
@@ -2290,7 +2307,7 @@ function renderFeatureCard(
                 variant={isCrossDrawerOpen ? 'outline' : 'ghost'}
                 tone={isCrossDrawerOpen ? 'accent' : undefined}
                 icon="bot"
-                disabled={busy || (totalItemCount === 0 && !feature.remoteRefs?.length)}
+                disabled={busy || !!feature.crossAgent?.hostId || (totalItemCount === 0 && !feature.remoteRefs?.length)}
                 onPress={() => toggleCrossAgentDrawer(feature.id)}
               >
                 跨仓智能体
@@ -2632,9 +2649,13 @@ export default function Panel() {
                       [...windowsLabels(f.remoteRefs || [],snapshot.windows), ...(f.windowsBranches || []).map(b =>
                         (snapshot.windows?.projects.find(p => p.id === b.projectId)?.name || '已离线项目') + ' · ' + b.branch)].join('\n') || '暂无关联'
                     }</Text>)}
-                  {snapshot.windowsBindings?.[f.id] ? <Button size="xs" onPress={() => handleFocusCrossAgent(f.id)}>切回已绑定会话</Button> :
+                  {snapshot.windowsBindings?.[f.id]?.hostId && !snapshot.windowsBindings[f.id].chatId
+                    ? handoffActions(f.id, snapshot.windowsBindings[f.id], busy)
+                    : snapshot.windowsBindings?.[f.id] ? <Row gap="xs" wrap>
+                      <Button size="xs" disabled={busy} onPress={() => handleFocusCrossAgent(f.id)}>切回已绑定会话</Button>
+                      <Button size="xs" disabled={busy} onPress={() => handleClearCrossAgent(f.id)}>解绑并重新选择范围</Button>
+                    </Row> :
                     <Button size="xs" onPress={() => toggleCrossAgentDrawer(f.id)}>{f.developmentLocation === 'mac' ? '预览 Mac 交接' : scopeFor(f.id)?.protectedScope ? '预览项目交接' : '预览 Windows 交接'}</Button>}
-                  {snapshot.windowsBindings?.[f.id] ? <Button size="xs" onPress={() => handleClearCrossAgent(f.id)}>解绑并重新选择范围</Button> : null}
                   {scopeFor(f.id)?.ids.map(id => <Button key={id} size="xs" onPress={() => runAction(() => plugin.request('workspace.open',{featureId:f.id,workspaceId:id}))}>{'打开 Mac 工作区 · ' + snapshot.workspaces[id].path}</Button>)}
                   {read(crossAgentDrawerFeatureIdAtom) === f.id ? renderCrossAgentDrawer(f,busy) : null}
                 </Box>

@@ -139,6 +139,38 @@ function buildMockSnapshot(overrides: Partial<DashboardSnapshot> = {}): Dashboar
 }
 
 describe('panel UI', () => {
+  test('Windows pending bindings expose only read-only verification, including legacy cards', async () => {
+    const id = JSON.stringify(['windows', 'pilot', 'card'])
+    const snapshot = buildMockSnapshot({
+      windows: {
+        hostId: 'pilot', installationId: 'install', updatedAt: 1, projects: [], workspaces: [],
+        cards: [{ id: 'card', name: 'Requirement', status: 'testing', notes: '', branchRefs: [], workspaceIds: [] }]
+      },
+      windowsBindings: { [id]: {
+        surface: 'bot', agent: 'codex', hostId: 'pilot', hostWorkspaceName: 'pilot', botId: 'pm', botName: 'PM',
+        launchedAt: 1, workspaceId: '', terminalId: null, pendingChat: { subject: 'Requirement', existingIds: [] }
+      } }
+    })
+    let checks = 0
+    const view = await mount(panel, { host: mockHost({ requests: {
+      'hub.snapshot': () => snapshot,
+      'feature.verifyHandoff': input => {
+        assert.equal(input.featureId, id)
+        checks++
+        return { state: 'unknown' as const, message: '没有原请求号，请核对收件记录' }
+      }
+    } }) })
+    await view.press({ text: '▸ Windows 同步需求（1）' })
+    await view.press({ text: '只读核验交接' })
+    assert.equal(checks, 1)
+    assert.equal(view.find({ type: 'Callout' })?.props.title, '没有原请求号，请核对收件记录')
+    for (const text of ['手动解绑', '解绑并重新选择范围', '切回已绑定会话', '预览 Windows 交接']) {
+      assert.equal(view.find({ text }), null)
+    }
+    assert.deepEqual(view.errors, [])
+    await view.unmount()
+  })
+
   test('groups Windows cards independently and keeps the selected tab through snapshot updates', async () => {
     const base = { notes: '', workspaceIds: [], branchRefs: [] }
     const legacy = { ...base, id: 'legacy', name: '旧卡片', notes: '正文提到已归档' }

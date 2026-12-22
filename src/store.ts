@@ -7,6 +7,7 @@ import type {
   AutoGroupWorkspaceRef,
   FeatureBranchRef,
   FeatureCrossAgent,
+  RemoteHandoff,
   FeatureGroup,
   FeatureHubStoredState,
   FeatureStatus,
@@ -130,6 +131,20 @@ function normalizeMrLinks(raw: unknown): MrLink[] {
   return links
 }
 
+export function normalizeHandoff(raw: unknown): RemoteHandoff | undefined {
+  if (!isRecord(raw) || typeof raw.callerHash !== 'string' || !/^[a-f0-9]{64}$/.test(raw.callerHash) ||
+      typeof raw.installationId !== 'string' || !raw.installationId) return
+  const { state, code, requestId, messageId } = raw
+  return {
+    state: state === 'accepted' || state === 'delivered' || state === 'rejected' ? state : 'unknown',
+    callerHash: raw.callerHash,
+    installationId: raw.installationId,
+    ...(typeof requestId === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(requestId) ? { requestId } : {}),
+    ...(typeof messageId === 'string' && /^msg_[a-zA-Z0-9_-]{1,100}$/.test(messageId) ? { messageId } : {}),
+    ...(typeof code === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(code) ? { code } : {})
+  }
+}
+
 function normalizeCrossAgent(raw: unknown): FeatureCrossAgent | null {
   if (!isRecord(raw)) return null
   const workspaceId = typeof raw.workspaceId === 'string' && raw.workspaceId.trim() ? raw.workspaceId.trim() : null
@@ -151,9 +166,11 @@ function normalizeCrossAgent(raw: unknown): FeatureCrossAgent | null {
     raw.surface === 'bot' || raw.surface === 'chat' || raw.surface === 'terminal' ? raw.surface : 'terminal'
   const sessionId =
     typeof raw.sessionId === 'string' && raw.sessionId.trim() ? raw.sessionId.trim() : null
+  const handoff = normalizeHandoff(raw.handoff)
   return {
     workspaceId: workspaceId ?? '',
     ...(surface === 'bot' ? {
+      ...(handoff ? { handoff } : {}),
       ...(typeof raw.projectKey === 'string' ? {projectKey:raw.projectKey} : {}),
       ...(typeof raw.approvedScope === 'string' ? {approvedScope:raw.approvedScope} : {}),
       ...(isRecord(raw.pendingChat) && typeof raw.pendingChat.subject === 'string' &&

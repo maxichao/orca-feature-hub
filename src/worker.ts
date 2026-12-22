@@ -34,6 +34,7 @@ import type {
   CrossAgentTargetOption,
   DashboardSnapshot,
   FeatureCrossAgent,
+  RemoteHandoff,
   FeatureGroup,
   FeatureHubStoredState,
   FocusProjectSnapshot,
@@ -55,6 +56,7 @@ import {
   discoverAutoGroups,
   isMainlineBranch,
   loadState,
+  normalizeHandoff,
   removeMrLinkFromFeature,
   removeWorkspaceFromAllFeatures,
   saveState,
@@ -652,19 +654,91 @@ async function listBots(): Promise<BotInfo[]> {
   })
 }
 
-function remoteChatIds(chats: unknown, subject: string): string[] {
-  if (!Array.isArray(chats)) throw workerError('action_failed', '无法读取远端会话列表')
-  return chats.filter(isRecord).flatMap(chat => {
-    const title = nonEmptyString(chat.title)
-    const id = nonEmptyString(chat.id)
-    return id && !chat.home && !chat.closed && (title === subject || title?.replace(/^[^:]+:\s*/, '') === subject) ? [id] : []
-  })
+async function digest(value: string) {
+  const bytes = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
+  return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
-export async function locateRemoteChat(hostId: string, botId: string, pending: { subject: string; existingIds: string[] }) {
-  const { chats } = await botCommand(['bot', 'chats', '--bot', botId, '--environment', hostId], 5000)
-  const ids = remoteChatIds(chats, pending.subject).filter(id => !pending.existingIds.includes(id))
-  return ids.length === 1 ? ids[0] : null
+async function callerHash(env: NodeJS.ProcessEnv) {
+  const session = env.ORCA_AGENT_SESSION_ID?.trim()
+  const terminal = env.ORCA_TERMINAL_HANDLE?.trim()
+  if (session) return digest('session:' + session)
+  if (terminal?.startsWith('term_')) return digest('terminal:' + terminal)
+  return null
+}
+
+function handoffNotice(handoff?: RemoteHandoff) {
+  const code = handoff?.code ? `（${handoff.code}）` : ''
+  switch (handoff?.state) {
+    case 'rejected': return `明确拒绝，未发出${code}。请检查调用身份与配对权限，确认后可手动解绑。`
+    case 'delivered': return '已确认送达。请在目标 Bot 查看会话，请勿重复发送。'
+    case 'accepted': return '已受理，尚未确认送达。请核验回执，请勿重复发送。'
+    default: return `送达待核验${code}。请核对目标 Bot 的收件记录，请勿重复发送。`
+  }
+}
+
+function blocksResend(binding?: FeatureCrossAgent | null) {
+  return binding?.hostId && !binding.chatId &&
+    binding.handoff?.state !== 'rejected' && binding.handoff?.state !== 'delivered'
+}
+
+// The full paired send returns only after peerMailDeliver. A concise ID or a
+// held delivery does not establish which remote bot received the message.
+function receiptState(result: Record<string, unknown>, target: BotInfo, original: RemoteHandoff): RemoteHandoff {
+  const message = isRecord(result.message) ? result.message : null
+  const id = message ? message.id : result.messageId
+  if (typeof id !== 'string' || !/^msg_[a-zA-Z0-9_-]{1,100}$/.test(id) ||
+      (original.messageId && original.messageId !== id) ||
+      (message && message.to !== 'bot:' + target.id) ||
+      (result.server !== undefined && result.server !== target.hostName)) return original
+  const delivered = message && result.server === target.hostName && !!target.hostName &&
+    (result.warnings === undefined || (Array.isArray(result.warnings) && !result.warnings.length))
+  return { ...original, messageId: id, state: delivered ? 'delivered' : 'accepted' }
+}
+
+async function sendHandoff(args: string[], target: BotInfo, initial: RemoteHandoff): Promise<RemoteHandoff> {
+  let response: Record<string, unknown> | null
+  try {
+    // Allow the CLI's own timeout to return structured recovery information.
+    response = JSON.parse(await activeOrcaCliExec([...args, '--full', '--json'], 130000))
+  } catch (error) {
+    const failure = error as OrcaCliError
+    response = null
+    for (const stream of [failure?.stdout, failure?.stderr]) {
+      if (!stream) continue
+      try {
+        const parsed = JSON.parse(stream)
+        if (parsed?.ok === false) { response = parsed; break }
+      } catch { /* Never include command lines or diagnostics in the binding. */ }
+    }
+    if (!response) return { ...initial, code: failure?.killed ? 'timeout' :
+      error instanceof SyntaxError ? 'invalid_output' : 'cli_error' }
+  }
+  if (!isRecord(response)) return { ...initial, code: 'invalid_output' }
+  if (response.ok === true && isRecord(response.result)) {
+    const withRequest = normalizeHandoff({
+      ...initial, requestId: response.orchestrationRequestId ?? response.result.orchestrationRequestId
+    }) ?? initial
+    const receipt = receiptState(response.result, target, withRequest)
+    return receipt === withRequest ? { ...withRequest, code: 'invalid_receipt' } : receipt
+  }
+  if (response.ok !== false || !isRecord(response.error)) return { ...initial, code: 'invalid_output' }
+  const { code, data } = response.error
+  const details = isRecord(data) ? data : {}
+  const recovery = isRecord(details.recovery) ? details.recovery : {}
+  const disposition = recovery.disposition
+  const rejected = disposition === 'not_sent' || (!disposition && details.requestSent === false) ||
+    (!disposition && details.effectsApplied === false &&
+    !['delivery_in_progress', 'runtime_timeout', 'remote_runtime_unavailable', 'runtime_unavailable', 'invalid_runtime_response'].includes(String(code)))
+  return normalizeHandoff({
+    ...initial, state: rejected ? 'rejected' : 'unknown', code,
+    requestId: details.orchestrationRequestId ?? recovery.orchestrationRequestId
+  }) ?? initial
+}
+
+async function scopeMatches(binding: FeatureCrossAgent, plan: unknown) {
+  const serialized = JSON.stringify(plan)
+  return binding.approvedScope === serialized || binding.approvedScope === await digest(serialized)
 }
 
 function openBotChat(bot: string, id: string) {
@@ -694,7 +768,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   activateWorker(orca)
 }
 
-export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync): void {
+export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, callerEnv: NodeJS.ProcessEnv = process.env): void {
   const disposables: Disposable[] = []
   const gitCache = new Map<string, { status: GitRepoStatus | null; checkedAt: number }>()
   const branchCache = new Map<string, { branches: ScannedLocalBranch[]; checkedAt: number }>()
@@ -2246,6 +2320,7 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync): v
         throw workerError('invalid_params', `未找到需求: ${featureId}`)
       }
 
+      if (blocksResend(feature.crossAgent)) throw Error(handoffNotice(feature.crossAgent?.handoff))
       const snapshotForScope = feature.developmentLocation || input.projectKey ? await buildSnapshot({cachedOnly:true}) : await scopeSnapshot()
       const selected = selectedRoute(feature,snapshotForScope,input.projectKey)
       const scope = snapshotForScope && projectScope(feature,snapshotForScope)
@@ -2295,32 +2370,25 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync): v
             const plan = selected ? selectedRoute(entry,fresh,selected.tab.key)?.plan : guarded && fresh ? remotePlan(entry,fresh) : null
             if ((guarded || input.scopePreview) && (!plan || plan.host !== hostId || input.scopePreview !== JSON.stringify(plan))) throw Error('项目范围已变化，请重新预览或拆分需求')
             const subject = plan?.subject || entry.name
-            const { chats: before } = await botCommand(['bot', 'chats', '--bot', target.id, '--environment', hostId], 5000)
-            const pendingChat = { subject, existingIds: remoteChatIds(before, subject) }
-            const launchedAt = Date.now()
-            const crossAgent: FeatureCrossAgent = { surface: 'bot', hostId, ...(selected ? {projectKey:selected.tab.key} : {}), ...(plan ? {approvedScope:JSON.stringify(plan)} : {}), botId: target.id, botName: target.name, pendingChat,
-              chatId: null, workspaceId: '', terminalId: null, agent, launchedAt, hostWorkspaceName: target.hostName || hostId }
-            let updated = await persistBinding(latest, entry, crossAgent)
-            const caller = process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_TERMINAL_HANDLE ? [] : ['--from', 'FH']
-            try {
-              await botCommand(['orchestration', 'send', ...caller, '--on', hostId, '--to', `bot:${target.id}`,
-                '--chat', 'new', '--type', 'handoff', '--subject', subject,
-                '--body', plan?.body || input.userPrompt?.trim() || entry.name], 20000)
-            } catch {
-              throw workerError('action_failed', `未确认送达，请先在 ${target.hostName} 的 ${target.name} 查看「${entry.name}」。已保留绑定，请勿重复发送。`)
+            const caller = await callerHash(callerEnv)
+            if (!caller) throw workerError('action_failed', '未发出（missing_caller）：插件缺少 Orca 会话或在线终端身份。请从有身份的 Orca 会话发起跨机交接。')
+            if (!target.hostInstallationId) throw workerError('action_failed', '未发出：无法确认配对主机的安装身份')
+            const initial: RemoteHandoff = { state: 'unknown', callerHash: caller, installationId: target.hostInstallationId }
+            const binding: FeatureCrossAgent = {
+              surface: 'bot', hostId, botId: target.id, botName: target.name, handoff: initial,
+              ...(selected ? { projectKey: selected.tab.key } : {}),
+              ...(plan ? { approvedScope: await digest(JSON.stringify(plan)) } : {}),
+              chatId: null, workspaceId: '', terminalId: null, agent, launchedAt: Date.now(),
+              hostWorkspaceName: target.hostName || hostId
             }
-            for (let i = 0; i < 3; i++) {
-              if (i) await new Promise(resolve => setTimeout(resolve, 300))
-              const id = await locateRemoteChat(hostId, target.id, pendingChat).catch(() => null)
-              if (id) {
-                crossAgent.chatId = id
-                delete crossAgent.pendingChat
-                updated = await persistBinding(latest, entry, crossAgent)
-                break
-              }
-            }
+            await persistBinding(latest, entry, binding)
+            const handoff = await sendHandoff(['orchestration', 'send', '--on', hostId, '--to', `bot:${target.id}`,
+              '--chat', 'new', '--type', 'handoff', '--subject', subject,
+              '--body', plan?.body || input.userPrompt?.trim() || entry.name], target, initial)
+            const crossAgent = { ...binding, handoff }
+            const updated = await persistBinding(latest, entry, crossAgent)
             return { feature: updated.feature, crossAgent, contextFilePath: null, fellBackToTerminal: false,
-              message: `已发送到 ${target.hostName} · ${botName}。请在该主机的 Bot 会话列表查看「${entry.name}」${crossAgent.chatId ? '' : '，尚未绑定，请勿重复投递'}` }
+              message: handoffNotice(handoff) }
           })
           return { ...result, snapshot: await publishSnapshot() }
         }
@@ -2459,6 +2527,56 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync): v
     }))
   )
 
+  disposables.push(orca.panels.handle('feature.verifyHandoff', async ({ featureId }) => {
+    await Promise.all([windows.ready, bindingsReady])
+    const current = await loadState(orca.storage)
+    const entry = current.features.find(f => f.id === featureId) || windowsFeature(featureId)
+    const binding = entry?.crossAgent
+    if (!binding?.hostId || !binding.botId) throw Error('找不到原跨机交接记录，请刷新')
+    const original = normalizeHandoff(binding.handoff)
+    const unknown = (reason: string) => ({
+      state: 'unknown' as const, message: reason + '。请在原主机核对 Bot 收件记录，请勿重复发送。'
+    })
+    if (original?.state === 'rejected') return { state: original.state, message: handoffNotice(original) }
+    if (!original && !entry?.windowsBranches) return unknown('旧绑定没有可核对的原请求号和安装身份')
+    if (original && original.callerHash !== await callerHash(callerEnv)) return unknown('调用身份已变化，无法核验原回执')
+    const installation = original?.installationId || (entry?.windowsBranches ? windows.mirror?.installationId : null)
+    const bots = await listBots().catch(() => [])
+    const matches = bots.filter(b => b.hostId === binding.hostId && b.id === binding.botId)
+    const target = matches[0]
+    if (!installation || !target || matches.length !== 1 || target.hostInstallationId !== installation ||
+        target.name !== binding.botName || target.hostName !== binding.hostWorkspaceName) {
+      return unknown('无法确认原配对安装或 Bot 身份')
+    }
+    let verified = original
+    let detail = original?.state === 'delivered' ? '已有目标主机的投递回执' : original?.requestId ? '回执不可用' : '没有原请求号'
+    if (original?.requestId && original.state !== 'delivered') {
+      // --on paired mail is submitted through the local runtime. Never query
+      // another caller's ledger or reissue a mutation to discover its outcome.
+      const receipt = await activeOrcaCliExec(['orchestration', 'request-show', '--request', original.requestId,
+        '--environment', 'local', '--json'], 8000).then(raw => {
+          const response: unknown = JSON.parse(raw)
+          return isRecord(response) && response.ok === true && isRecord(response.result) ? response.result : null
+        }).catch(() => null)
+      if (receipt?.requestId === original.requestId) {
+        if (receipt.state === 'absent') detail = '未查到回执，结果仍未知'
+        if (receipt.method === 'orchestration.send' && receipt.state === 'pending') detail = '原请求仍待确认'
+        if (receipt.method === 'orchestration.send' && receipt.state === 'completed' && isRecord(receipt.receipt)) {
+          const result = receipt.receipt
+          if (result.server === target.hostName && isRecord(result.message) && result.message.to === 'bot:' + target.id) {
+            verified = receiptState(result, target, original)
+            if (verified !== original) detail = '已匹配原请求和目标'
+          }
+        }
+      }
+    }
+    const listing = await botCommand(['bot', 'chats', '--bot', target.id, '--environment', binding.hostId], 5000).catch(() => null)
+    const chats = listing?.chats
+    const count = Array.isArray(chats) ? chats.filter(chat => isRecord(chat) && !chat.home && !chat.closed).length : null
+    const evidence = count === null ? '无法读取会话列表' : `目标有 ${count} 个普通会话，标题无法证明送达`
+    return { state: verified?.state ?? 'unknown', message: `${detail}。${evidence}。${handoffNotice(verified)}` }
+  }))
+
   disposables.push(
     orca.panels.handle('feature.focusCrossAgent', (input) => route(async () => {
       const featureId = input.featureId?.trim()
@@ -2480,7 +2598,7 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync): v
       const snapshotForFocus = feature.developmentLocation || crossAgent.projectKey ? await buildSnapshot({cachedOnly:true}) : await scopeSnapshot()
       const selected = selectedRoute(feature,snapshotForFocus,crossAgent.projectKey)
       if (feature.developmentLocation && selected?.tab.key !== crossAgent.projectKey) throw Error('开发位置已变化，请解除旧会话绑定')
-      if (selected && (selected.plan ? crossAgent.hostId !== selected.plan.host || crossAgent.approvedScope !== JSON.stringify(selected.plan) :
+      if (selected && (selected.plan ? crossAgent.hostId !== selected.plan.host || !await scopeMatches(crossAgent, selected.plan) :
         crossAgent.hostId || !selected.ids.includes(crossAgent.workspaceId) || crossAgent.botName !== 'PM-mac')) throw Error('项目位置已变化，请解绑后重新预览')
       if (selected && !selected.plan) {
         const bots = (await listBots()).filter(b => !b.hostId && !b.paused && b.id === crossAgent.botId && b.name === 'PM-mac')
@@ -2489,30 +2607,17 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync): v
       if (!selected && snapshotForFocus && projectScope(feature,snapshotForFocus).protectedScope) {
         const scope = projectScope(feature,snapshotForFocus)
         const plan = remotePlan(feature,snapshotForFocus)
-        if (crossAgent.hostId ? (!plan || crossAgent.approvedScope !== JSON.stringify(plan)) :
+        if (crossAgent.hostId ? (!plan || !await scopeMatches(crossAgent, plan)) :
           (scope.problem || !scope.ids.includes(crossAgent.workspaceId))) throw Error('原绑定已失效，请解绑并重新选择本次交接范围')
       }
       if (crossAgent.surface === 'bot') {
         const { botName } = crossAgent
-        let chatId = crossAgent.chatId
+        const chatId = crossAgent.chatId
         if (crossAgent.hostId) {
           const target = (await listBots()).find(b => b.hostId === crossAgent.hostId && b.id === crossAgent.botId)
           if (!target || (selected?.plan && (target.hostInstallationId !== selected.plan.installation || target.name !== 'PM-win' || target.paused)) || ((feature.windowsBranches || feature.remoteRefs?.length) && target.hostInstallationId !== windows.mirror?.installationId)) throw workerError('action_failed', '原配对主机或 Bot 不可用，请检查连接')
           const where = `${target.hostName} → ${target.name} →「${feature.name}」`
-          if (!chatId && crossAgent.pendingChat) {
-            chatId = await locateRemoteChat(crossAgent.hostId, target.id, crossAgent.pendingChat)
-            if (chatId) await writeState(async latest => {
-              const entry = latest.features.find(f => f.id === featureId) || windowsFeature(featureId)
-              const binding = entry?.crossAgent
-              if (!binding || binding.hostId !== crossAgent.hostId || binding.botId !== target.id || binding.launchedAt !== crossAgent.launchedAt) {
-                throw workerError('action_failed', '绑定已变化，请刷新')
-              }
-              const rebound = { ...binding, chatId }
-              delete rebound.pendingChat
-              await persistBinding(latest, entry!, rebound)
-            })
-          }
-          if (!chatId) throw workerError('action_failed', `已发送，请在 ${where} 查看，请勿重复投递`)
+          if (!chatId) throw workerError('action_failed', handoffNotice(crossAgent.handoff))
           await botCommand(['bot', 'chats', 'open', chatId, '--bot', target.id, '--environment', crossAgent.hostId, '--focus'])
             .catch(() => { throw workerError('action_failed', `请在 ${where} 打开会话 ${chatId}`) })
           return { ok: true, focusedTerminal: false, fellBackToWorkspace: false, message: `已在 ${where} 打开会话` }
@@ -2571,6 +2676,8 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync): v
       const { nextState, feature } = await writeState(async current => {
         await Promise.all([bindingsReady,windows.ready])
         const mirrorCard = windowsFeature(featureId)
+        const binding = (mirrorCard || current.features.find(f => f.id === featureId))?.crossAgent
+        if (blocksResend(binding)) throw Error(handoffNotice(binding?.handoff))
         if (mirrorCard) {
           if (bindingsLocked) throw Error('请解锁钥匙串后重启插件')
           const next = {...windowsBindings}

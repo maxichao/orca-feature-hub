@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "feature-hub",
   "name": "跨项目需求管家 / Feature Hub",
-  "version": "0.2.9",
+  "version": "0.2.10",
   "description": "按需求组织多仓 Worktree：分支自动归组、Git 与智能体状态、批量建分支、跨仓 Chat/CLI 上下文与专注模式。 Organize cross-repo features with branch grouping, Git/agent status, batch worktrees, Chat/CLI context and focus mode.",
   "license": "MIT",
   "homepage": "https://github.com/maxichao/orca-feature-hub",

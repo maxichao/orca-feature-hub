@@ -38,13 +38,19 @@ export interface FeatureCrossAgent {
   surface?: CrossSurface
   hostId?: string
   botId?: string
+  projectKey?: string
+  approvedScope?: string
   pendingChat?: { subject: string; existingIds: string[] }
   botName?: string | null
   chatId?: string | null
   sessionId?: string | null
 }
 
+export type DevelopmentLocation = 'mac' | 'windows'
+
 export type FeatureGroup = {
+  developmentLocation?: DevelopmentLocation
+  locationMappings?: import('./mac-policy').MacRule[]
   remoteRefs?: RemoteSelection[]
   windowsBranches?: FeatureBranchRef[]
   id: string
@@ -175,6 +181,7 @@ export type BatchJob = {
 }
 
 export type DashboardSnapshot = {
+  macRules?: import('./mac-policy').MacRule[]
   windows?: WindowsMirror
   windowsError?: string
   windowsBindings?: Record<string, FeatureCrossAgent>
@@ -222,6 +229,7 @@ export type BranchCreateWorktreeResult = {
 
 export type LaunchAgentInput = {
   workspaceId: string
+  featureId?: string
   agent: string
   prompt?: string
   surface?: AgentSurface
@@ -277,6 +285,10 @@ export type ClearCrossAgentResult = {
 
 declare module 'orca' {
   interface PluginRequests {
+    'project.macRule': {
+      input: {host: string | null; project: string; enabled: boolean; machine?: 'mac' | 'windows'; remoteProject?: string; remoteHost?: string; remoteInstallation?: string; workspace?: string; installation?: string}
+      output: DashboardSnapshot
+    }
     'hub.snapshot': {
       input: { refreshGit?: boolean; syncWindows?: boolean } | undefined
       output: DashboardSnapshot
@@ -284,6 +296,8 @@ declare module 'orca' {
     'feature.create': {
       input: {
         name: string
+        locationMappings?: import('./mac-policy').MacRule[]
+        developmentLocation?: DevelopmentLocation
         status?: FeatureStatus
         remoteRefs?: RemoteSelection[]
         notes?: string
@@ -295,8 +309,11 @@ declare module 'orca' {
     }
     'feature.update': {
       input: {
+        installation?: string
         id: string
         name?: string
+        locationMappings?: import('./mac-policy').MacRule[]
+        developmentLocation?: DevelopmentLocation
         status?: FeatureStatus
         remoteRefs?: RemoteSelection[]
         notes?: string
@@ -345,7 +362,7 @@ declare module 'orca' {
       output: { feature: FeatureGroup; snapshot: DashboardSnapshot }
     }
     'branch.checkout': {
-      input: { projectId: string; branch: string }
+      input: { projectId: string; branch: string; featureId?:string }
       output: BranchCheckoutResult
     }
     'branch.createWorktree': {
@@ -358,7 +375,7 @@ declare module 'orca' {
       output: BranchCreateWorktreeResult
     }
     'workspace.open': {
-      input: { workspaceId: string }
+      input: { workspaceId: string; featureId?: string }
       output: { opened: boolean }
     }
     'agent.launch': {
@@ -384,6 +401,7 @@ declare module 'orca' {
     }
     'feature.previewContext': {
       input: {
+        projectKey?: string
         featureId: string
         includeGit?: boolean
         includeConversations?: boolean
@@ -400,6 +418,8 @@ declare module 'orca' {
         hostId?: string
         botId?: string
         botName?: string
+        projectKey?: string
+        scopePreview?: string
         userPrompt?: string
         includeGit?: boolean
         includeConversations?: boolean
@@ -407,7 +427,7 @@ declare module 'orca' {
       output: LaunchCrossAgentResult
     }
     'feature.focusCrossAgent': {
-      input: { featureId: string }
+      input: { featureId: string; projectKey?: string }
       output: FocusCrossAgentResult
     }
     'feature.clearCrossAgent': {

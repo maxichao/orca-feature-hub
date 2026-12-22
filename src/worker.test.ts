@@ -2887,3 +2887,136 @@ describe('orca CLI resolution and child env', () => {
     assert.equal('ELECTRON_RUN_AS_NODE' in spawned[2].options.env, false)
   })
 })
+
+test('Mac policy survives restart, rejects stale routes before sending, and hands local context to PM-mac',async () => {
+  const host = mockHost({results:{
+    'project.list': () => ({projects:createFixtureProjects(),truncated:false}),
+    'workspace.list': () => ({workspaces:createFixtureWorkspaces(),truncated:false}),
+    'agents.list': () => ({agents:[]}), 'statusBar.update': () => ({ok:true})
+  }})
+  let worker = await mountWorker(main,{host})
+  let sends = 0
+  setOrcaCliExecutor(async args => {
+    assert.ok(!args.includes('--on') && !args.includes('--environment'))
+    if (args[1] === 'send') {
+      sends++
+      assert.ok(args.includes('bot:mac'))
+      const path = args[args.indexOf('--body-file')+1]
+      const body = readFileSync(path,'utf8')
+      assert.match(body,/只可使用本机 Worker/)
+      assert.match(body,/order-sync/)
+      assert.ok(!body.includes('sensitive-shared-notes'))
+      unlinkSync(path)
+    }
+    return JSON.stringify({result:{bots:[{id:'mac',name:'PM-mac'}], chats:[]}})
+  })
+  try {
+    const {feature} = await worker.request('feature.create',{name:'Private',notes:'sensitive-shared-notes',workspaceIds:['ws-order-sync']})
+    await worker.request('project.macRule',{host:null,project:'p-order',enabled:true})
+    await worker.deactivate()
+    worker = await mountWorker(main,{host})
+    const snapshot = await worker.request('hub.snapshot',{})
+    assert.equal(snapshot.macRules?.[0].project,'p-order')
+    const input = {featureId:feature.id,surface:'bot' as const,botName:'PM-mac',botId:'mac',agent:'codex',includeGit:false,includeConversations:false}
+    await assert.rejects(worker.request('feature.launchCrossAgent',{...input,hostId:'win'}))
+    await assert.rejects(worker.request('feature.launchCrossAgent',{...input,targetWorkspaceId:'ws-pay-sync'}))
+    await assert.rejects(worker.request('agent.launch',{featureId:feature.id, workspaceId:'ws-pay-sync',agent:'codex'}))
+    assert.equal(sends,0)
+    const result = await worker.request('feature.launchCrossAgent',input)
+    assert.equal(result.crossAgent.workspaceId,'ws-order-sync')
+    assert.equal(sends,1)
+    await worker.request('project.macRule',{host:null,project:'p-order',enabled:false})
+    assert.equal((await worker.request('hub.snapshot',{})).macRules?.length,0)
+  } finally {setOrcaCliExecutor(null); await worker.deactivate()}
+})
+
+import { windowsSync } from './windows-sync'
+import { featureProjects, projectDelivery, requirementDelivery } from './mac-policy'
+test('switching machines retains bindings and sends only the selected Windows inventory to the pinned PM', async () => {
+  const mirror = {hostId:'win',installationId:'installation',updatedAt:1,projects:[{id:'target',name:'Windows API'}],workspaces:[],cards:[]}
+  const host = mockHost({storage:{windowsMirrorV1:JSON.stringify(mirror)},results:{
+    'project.list': () => ({projects:createFixtureProjects(),truncated:false}),
+    'workspace.list': () => ({workspaces:createFixtureWorkspaces(),truncated:false}),
+    'agents.list': () => ({agents:[]}), 'statusBar.update': () => ({ok:true})
+  }})
+  const module = {default:(api:Parameters<typeof main.activateWorker>[0]) => main.activateWorker(api,(storage,command,collect) => windowsSync(storage,command,collect,async (_,text) => text))}
+  const worker = await mountWorker(module,{host})
+  const sends: string[][] = []
+  let reachable = true
+  setOrcaCliExecutor(async args => {
+    if (args[1] === 'send') sends.push([...args])
+    return JSON.stringify({result:{bots: reachable ? [{id:'remote',name:'PM-win',server:{on:'win'}}] : [],
+      environments:[{id:'win',name:'win',installationId:'installation'}], chats:[]}})
+  })
+  try {
+    const {feature} = await worker.request('feature.create',{name:'Secret feature title',notes:'Secret notes',workspaceIds:['ws-order-sync','ws-pay-sync']})
+    await worker.request('project.macRule',{host:null,project:'p-pay',enabled:true})
+    const change = {host:null,project:'p-order',enabled:false,machine:'windows' as const}
+    await worker.request('project.macRule',change)
+    const input = {featureId:feature.id,projectKey:JSON.stringify([null,'p-order']),agent:'codex',surface:'bot' as const,hostId:'win',botId:'remote',botName:'PM-win',userPrompt:'Secret transcript'}
+    await assert.rejects(worker.request('feature.launchCrossAgent',input))
+    await worker.request('project.macRule',{...change,remoteHost:'win',remoteInstallation:'installation',remoteProject:'target'})
+    await worker.request('project.macRule',{...change,enabled:true,machine:'mac'})
+    await assert.rejects(worker.request('feature.launchCrossAgent',input))
+    const snapshot = await worker.request('project.macRule',change)
+    const plan = projectDelivery(featureProjects(feature,snapshot).find(t => t.key === input.projectKey)!,snapshot).plan
+    const preview = JSON.stringify(plan)
+    await assert.rejects(worker.request('feature.launchCrossAgent',{...input,scopePreview:preview,botName:'PM-mac'}))
+    reachable = false
+    await assert.rejects(worker.request('feature.launchCrossAgent',{...input,scopePreview:preview}))
+    assert.equal(sends.length,0)
+    reachable = true
+    await worker.request('feature.launchCrossAgent',{...input,scopePreview:preview})
+    assert.equal(sends.length,1)
+    assert.ok(sends[0].includes('Windows API [target]'))
+    assert.ok(!sends[0].join(' ').match(/Secret|p-pay|order-sync|fake|body-file/))
+    await assert.rejects(worker.request('feature.focusCrossAgent',{featureId:feature.id,projectKey:JSON.stringify([null,'p-pay'])}))
+  } finally {setOrcaCliExecutor(null); await worker.deactivate()}
+})
+
+test('feature-level location survives restart, covers later projects, isolates shared projects and pins PM',async () => {
+  const mirror = {hostId:'win',installationId:'install',updatedAt:1,projects:[{id:'w',name:'Public service'}],workspaces:[],cards:[{
+    id:'synced',name:'Readonly',status:'testing',notes:'',workspaceIds:[],branchRefs:[{projectId:'w',branch:'main'}]}]}
+  const host = mockHost({storage:{windowsMirrorV1:JSON.stringify(mirror)},results:{
+    'project.list':() => ({projects:createFixtureProjects(),truncated:false}),
+    'workspace.list':() => ({workspaces:createFixtureWorkspaces(),truncated:false}),
+    'agents.list':() => ({agents:[]}), 'statusBar.update':() => ({ok:true})
+  }})
+  const module = {default:(api:Parameters<typeof main.activateWorker>[0]) => main.activateWorker(api,
+    (storage,command,collect) => windowsSync(storage,command,collect,async (_,text) => text))}
+  let worker = await mountWorker(module,{host})
+  const sends:string[][] = []
+  setOrcaCliExecutor(async args => {
+    if (args[1] === 'send') sends.push([...args])
+    return JSON.stringify({result:{bots:[{id:'remote',name:'PM-win',server:{on:'win'}}],environments:[{id:'win',name:'win',installationId:'install'}],chats:[]}})
+  })
+  try {
+    const a = (await worker.request('feature.create',{name:'Secret',developmentLocation:'mac'})).feature
+    const b = (await worker.request('feature.create',{name:'Private brief',developmentLocation:'windows',workspaceIds:['ws-order-sync']})).feature
+    await worker.request('feature.attachWorkspaces',{featureId:a.id,workspaceIds:['ws-order-sync','ws-pay-sync']})
+    await worker.deactivate()
+    worker = await mountWorker(module,{host})
+    const preview = await worker.request('feature.previewContext',{featureId:a.id,includeGit:false,includeConversations:false})
+    assert.equal(preview.repoCount,2)
+    const cmd = {surface:'bot' as const,agent:'codex',hostId:'win',botName:'PM-win',botId:'remote',userPrompt:'Secret transcript'}
+    await assert.rejects(worker.request('feature.launchCrossAgent',{...cmd,featureId:a.id}))
+    await assert.rejects(worker.request('feature.launchCrossAgent',{...cmd,featureId:b.id}))
+    const mapped = await worker.request('feature.update',{id:b.id,locationMappings:[{host:null,project:'p-order',knownWorkspaces:[],remoteHost:'win',remoteInstallation:'install',remoteProject:'w'}]})
+    const delivery = requirementDelivery(mapped.feature,mapped.snapshot)
+    assert.ok(delivery.plan)
+    assert.equal(sends.length,0)
+    await worker.request('feature.launchCrossAgent',{...cmd,featureId:b.id,scopePreview:JSON.stringify(delivery.plan)})
+    assert.equal(sends.length,1)
+    assert.ok(sends[0].includes('Public service [w]'))
+    assert.ok(!sends[0].join(' ').match(/Secret|Private|fake|order-sync|body-file/))
+    await worker.request('feature.update',{id:b.id,developmentLocation:'mac'})
+    await assert.rejects(worker.request('feature.focusCrossAgent',{featureId:b.id}))
+    const cardId = JSON.stringify(['windows','win','synced'])
+    await worker.request('feature.update',{id:cardId,developmentLocation:'mac',installation:'install'})
+    await assert.rejects(worker.request('feature.update',{id:cardId,name:'Changed',developmentLocation:'windows',installation:'install'}))
+    const restored = await worker.request('hub.snapshot',{})
+    assert.equal(restored.windows?.localLocations?.synced.developmentLocation,'mac')
+    assert.equal(restored.windows?.cards[0].name,'Readonly')
+    assert.deepEqual(restored.macRules,[])
+  } finally {setOrcaCliExecutor(null);await worker.deactivate()}
+})

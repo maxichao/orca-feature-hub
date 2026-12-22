@@ -7,6 +7,8 @@ describe('community presentation fixtures', () => {
     const host = mockHost({ requests: { 'hub.snapshot': () => showcaseSnapshot } })
     const view = await mount(panel, { host })
     assert.ok(view.find({ text: '统一结账 / Unified checkout' }))
+    assert.equal(view.findAll({ type: 'Button', text: '新建需求' }).length, 1)
+    assert.equal(view.find({ label: '需求名称' }), null)
     const group = { type: 'Button' as const, text: '▸ 关联工作区和分支（3）' }
     assert.ok(view.find(group))
     for (const project of showcaseSnapshot.projects) assert.equal(view.find({ text: project.name }), null)

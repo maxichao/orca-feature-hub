@@ -154,6 +154,8 @@ function normalizeCrossAgent(raw: unknown): FeatureCrossAgent | null {
   return {
     workspaceId: workspaceId ?? '',
     ...(surface === 'bot' ? {
+      ...(typeof raw.projectKey === 'string' ? {projectKey:raw.projectKey} : {}),
+      ...(typeof raw.approvedScope === 'string' ? {approvedScope:raw.approvedScope} : {}),
       ...(isRecord(raw.pendingChat) && typeof raw.pendingChat.subject === 'string' &&
         Array.isArray(raw.pendingChat.existingIds) && raw.pendingChat.existingIds.every(id => typeof id === 'string')
         ? { pendingChat: { subject: raw.pendingChat.subject, existingIds: raw.pendingChat.existingIds as string[] } } : {}),
@@ -202,6 +204,8 @@ function normalizeFeature(raw: unknown): FeatureGroup | null {
     status,
     notes,
     mrLinks,
+    ...(Array.isArray(raw.locationMappings) ? {locationMappings:raw.locationMappings.filter(r => isRecord(r) && typeof r.project === 'string' && Array.isArray(r.knownWorkspaces))} : {}),
+    ...(raw.developmentLocation === 'mac' || raw.developmentLocation === 'windows' ? {developmentLocation:raw.developmentLocation} : {}),
     ...(Array.isArray(raw.remoteRefs) ? {remoteRefs: remoteRefs(raw.remoteRefs)} : {}),
     workspaceIds,
     branchRefs,
@@ -276,11 +280,19 @@ export function validateExternalUrl(url: string): string {
   return trimmed
 }
 
+function locationField(location: FeatureGroup['developmentLocation']) {
+  if (location === undefined) return {}
+  if (location !== 'mac' && location !== 'windows') throw Error('请选择有效的开发位置')
+  return {developmentLocation:location}
+}
+
 export function createFeature(
   state: FeatureHubStoredState,
   input: {
     name: string
     status?: FeatureStatus
+    locationMappings?: FeatureGroup['locationMappings']
+    developmentLocation?: FeatureGroup['developmentLocation']
     remoteRefs?: FeatureGroup['remoteRefs']
     notes?: string
     workspaceIds?: string[]
@@ -305,6 +317,8 @@ export function createFeature(
   })
   const feature: FeatureGroup = {
     id: generateId('feat'),
+    ...locationField(input.developmentLocation),
+    ...(input.locationMappings ? {locationMappings:input.locationMappings} : {}),
     ...(input.remoteRefs ? {remoteRefs: remoteRefs(input.remoteRefs)} : {}),
     name,
     status,
@@ -331,6 +345,8 @@ export function updateFeature(
     id: string
     name?: string
     status?: FeatureStatus
+    locationMappings?: FeatureGroup['locationMappings']
+    developmentLocation?: FeatureGroup['developmentLocation']
     remoteRefs?: FeatureGroup['remoteRefs']
     notes?: string
   },
@@ -353,6 +369,8 @@ export function updateFeature(
     name: nextName,
     status: nextStatus,
     notes: nextNotes,
+    ...locationField(input.developmentLocation),
+    ...(input.locationMappings ? {locationMappings:input.locationMappings} : {}),
     ...(input.remoteRefs ? {remoteRefs: remoteRefs(input.remoteRefs)} : {}),
     updatedAt: now
   }

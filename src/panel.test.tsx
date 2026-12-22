@@ -156,7 +156,7 @@ describe('panel UI', () => {
         {id:'win',hostId:'pilot',hostName:'example-host',name:'PM-win',paused:false,agent:'codex',specialty:null}]
     }})
     const view = await mount(panel,{host})
-    await view.press({text:'新建'})
+    await view.press({text:'新建需求'})
     await view.press({text:'▸ Windows 项目和工作区（1）'})
     await view.type({label:'需求名称'},'Linked')
     await view.type({label:'搜索 Windows 项目或工作区'},'Windows-only')
@@ -167,6 +167,7 @@ describe('panel UI', () => {
     await view.press({text:'▸ Windows 项目和工作区（1）'})
     assert.equal(view.valueOf({label:'搜索 Windows 项目或工作区'}),'Windows-only')
     assert.ok(view.find({text:'▸ 已选 Windows 关联（1）'}))
+    await view.select({label:'开发位置'},'windows')
     await view.press({text:'创建需求'})
     assert.ok(saved)
     assert.ok(view.find({text:'▸ 关联工作区和分支（2）'}))
@@ -410,8 +411,8 @@ describe('panel UI', () => {
     await view.type({ label: '新分支 / Worktree 名称' }, 'feature/promo-v3', { replace: true })
     await view.type({ label: '基础分支（可选）' }, 'main', { replace: true })
     await view.press({text:/▸ 可选 Git 仓库/})
-    await view.toggle({ label: 'order-service' })
-    await view.toggle({ label: 'user-web' })
+    await view.toggle({ type:'Checkbox',label: 'order-service' })
+    await view.toggle({ type:'Checkbox',label: 'user-web' })
     await view.press({ text: '开始批量创建' })
 
     assert.deepEqual(batchInput, {
@@ -641,8 +642,9 @@ describe('panel UI', () => {
     const view = await mount(panel, { host })
 
     // Create a new feature with batch switch enabled to verify 50-project picker stays compact
-    await view.press({ text: '新建' })
+    await view.press({ text: '新建需求' })
     await view.type({ label: '需求名称' }, '账务中心升级', { replace: true })
+    await view.select({label:'开发位置'},'mac')
     await view.toggle({ label: '同时批量跨仓建分支' })
     await view.press({text:/▸ 可选 Git 仓库/})
     assert.ok(view.find({ text: /展开其余 35 个仓库/ }))
@@ -910,7 +912,7 @@ describe('panel UI', () => {
     const view = await mount(panel, { host })
 
     const assertInlineInsideSecondCard = (headingNeedle: string) => {
-      const tabsNode = view.find({ type: 'Tabs' })
+      const tabsNode = view.find({ type: 'Tabs',label:'需求状态分组' })
       const searchNode = view.find({ label: '搜索需求或仓库' })
       const card1TitleNode = view.find({ text: '订单支付改造' })
       const card2TitleNode = view.find({ text: '多次改签' })
@@ -968,7 +970,7 @@ describe('panel UI', () => {
 
     const assertInGlobalTopArea = (headingNeedle: string | RegExp) => {
       const searchNode = view.find({ label: '搜索需求或仓库' })
-      const tabsNode = view.find({ type: 'Tabs' })
+      const tabsNode = view.find({ type: 'Tabs',label:'需求状态分组' })
       const headingNode = view.find({ text: headingNeedle })
       assert.ok(searchNode && tabsNode && headingNode, `expected global view "${String(headingNeedle)}"`)
       const searchPath = parsePath(searchNode.path)
@@ -1006,7 +1008,7 @@ describe('panel UI', () => {
     assertInlineInsideSecondCard('拉起智能体 · payment-service')
 
     // 6. Global actions 「新建」 and 「自动归组」 stay in the top area above Search / Tabs
-    await view.press({ type: 'Button', text: '新建' })
+    await view.press({ type: 'Button', text: '新建需求' })
     assertInGlobalTopArea('新建需求')
     assert.equal(view.find({ text: /拉起智能体 · payment-service/ }), null)
 
@@ -1018,4 +1020,66 @@ describe('panel UI', () => {
     assert.deepEqual(view.refusals, [])
     await view.unmount()
   })
+})
+
+test('the location radio is available before projects, cancellation discards it, and edits stay scoped',async () => {
+  let snapshot = buildMockSnapshot()
+  const original = snapshot.features[0]
+  let writes = 0
+  let rejectSave = true
+  const host = mockHost({requests:{
+    'hub.snapshot': () => snapshot,
+    'feature.create': input => {
+      if (rejectSave) throw new Error('模拟保存失败')
+      assert.equal(input.developmentLocation,'windows')
+      assert.equal(input.workspaceIds,undefined)
+      const feature = {...original,id:'loc',name:input.name,workspaceIds:[],developmentLocation:input.developmentLocation}
+      snapshot = {...snapshot,features:[feature,...snapshot.features]}
+      writes++
+      return {feature,snapshot}
+    },
+    'feature.update': input => {
+      const feature = {...snapshot.features[0],developmentLocation:input.developmentLocation}
+      snapshot = {...snapshot,features:[feature,...snapshot.features.slice(1)]}
+      writes++
+      return {feature,snapshot}
+    }
+  }})
+  const view = await mount(panel,{host})
+  await view.press({text:'新建需求'})
+  await view.press({text:'创建需求'})
+  assert.equal(view.find({type:'Callout'})?.props.title,'请输入需求名称')
+  await view.type({label:'需求名称'},'待取消')
+  await view.select({label:'开发位置'},'mac')
+  await view.press({text:'取消'})
+  assert.equal(writes,0)
+  await view.press({text:'新建需求'})
+  assert.ok(!view.valueOf({label:'需求名称'}))
+  assert.ok(!view.valueOf({label:'开发位置'}))
+  await view.type({label:'需求名称'},'示例需求')
+  await view.select({label:'开发位置'},'windows')
+  await view.press({text:'创建需求'})
+  assert.equal(view.find({type:'Callout'})?.props.title,'创建需求失败')
+  await view.post('hub.updated',snapshot)
+  assert.equal(view.valueOf({label:'需求名称'}),'示例需求')
+  assert.equal(view.valueOf({label:'开发位置'}),'windows')
+  rejectSave = false
+  await view.press({text:'创建需求'})
+  assert.equal(view.find({label:'需求名称'}),null)
+  assert.equal(writes,1)
+  assert.ok(view.find({type:'Badge',text:'Windows'}))
+  assert.equal(view.find({label:'选择项目'}),null)
+  assert.equal(view.find({text:'切到 Windows'}),null)
+  await view.unmount()
+  const reopened = await mount(panel,{host})
+  await reopened.press(reopened.findAll({text:'编辑'})[0])
+  assert.equal(reopened.valueOf({label:'开发位置'}),'windows')
+  await reopened.select({label:'开发位置'},'mac')
+  await reopened.press({text:'保存修改'})
+  await reopened.post('hub.updated',snapshot)
+  assert.equal(snapshot.features[0].developmentLocation,'mac')
+  assert.equal(snapshot.features[1],original)
+  assert.equal(writes,2)
+  assert.deepEqual(reopened.errors,[])
+  await reopened.unmount()
 })

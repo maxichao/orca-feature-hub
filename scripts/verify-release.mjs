@@ -5,11 +5,11 @@ import { dirname, resolve } from 'node:path'
 import { execFileSync } from 'node:child_process'
 
 const manifest = JSON.parse(await readFile('orca-plugin.json', 'utf8'))
-const previous = JSON.parse(execFileSync('git', ['show', 'v0.2.6:orca-plugin.json'], { encoding: 'utf8' }))
+const previous = JSON.parse(execFileSync('git', ['show', 'v0.2.7:orca-plugin.json'], { encoding: 'utf8' }))
 for (const key of ['id', 'engines', 'execution', 'pluginApi', 'main', 'contributes', 'capabilities']) {
   assert.deepEqual(manifest[key], previous[key], `Changed runtime manifest field: ${key}`)
 }
-assert.equal(manifest.version, '0.2.7')
+assert.equal(manifest.version, '0.2.8')
 assert.equal(manifest.license, 'MIT')
 assert.ok(!Object.hasOwn(manifest, 'publisher'))
 assert.ok((await readFile('LICENSE', 'utf8')).includes('Copyright (c) 2026 maxichao'))

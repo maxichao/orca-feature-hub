@@ -3,10 +3,11 @@ export type RemoteItem = { id: string; name: string; projectId?: string; branch?
 export type WindowsCard = { id: string; name: string; status: FeatureStatus; notes: string; workspaceIds: string[]; branchRefs: { projectId: string; branch: string }[] }
 export type WindowsMirror = {
   hostId: string; installationId: string; updatedAt: number
+  localLocations?: Record<string, Pick<import('./protocol').FeatureGroup,'developmentLocation'|'locationMappings'>>
   inventoryAt?: number; cardsAt?: number; warning?: string
   projects: RemoteItem[]; workspaces: RemoteItem[]; cards: WindowsCard[]
 }
-export type RemoteSelection = { hostId: string; kind: 'project' | 'workspace'; id: string }
+export type RemoteSelection = { hostId: string; installationId?: string; kind: 'project' | 'workspace'; id: string }
 export function selectedLines(refs: RemoteSelection[], mirror?: WindowsMirror) {
   return refs.map(ref => {
     const item = mirror?.hostId === ref.hostId && (ref.kind === 'project' ? mirror.projects : mirror.workspaces).find(x => x.id === ref.id)
@@ -19,7 +20,7 @@ export function selectedLines(refs: RemoteSelection[], mirror?: WindowsMirror) {
 export function mirrorFeatures(mirror?: WindowsMirror): import('./protocol').FeatureGroup[] {
   if (!mirror) return []
   return mirror.cards.map(card => ({
-    id: JSON.stringify(['windows',mirror.hostId,card.id]), name: card.name, notes: card.notes, status: card.status,
+    ...mirror.localLocations?.[card.id], id: JSON.stringify(['windows',mirror.hostId,card.id]), name: card.name, notes: card.notes, status: card.status,
     workspaceIds: [], branchRefs: [], mrLinks: [], createdAt: 0, updatedAt: mirror.updatedAt,
     remoteRefs: [...card.workspaceIds.map(id => ({hostId: mirror.hostId, kind:'workspace' as const, id})),
       ...Array.from(new Set(card.branchRefs.map(b => b.projectId))).map(id => ({hostId:mirror.hostId, kind:'project' as const,id}))],

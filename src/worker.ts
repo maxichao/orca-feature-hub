@@ -1,3 +1,4 @@
+import { requirementDelivery, featureProjects, projectDelivery, localFeature, localInstruction, projectScope, remotePlan, type MacRule } from './mac-policy'
 import { collectWindows, loadWindowsSource, windowsSync } from './windows-sync'
 import { mirrorFeatures } from './windows-model'
 import { mirrorCipher } from './windows-cache'
@@ -690,18 +691,120 @@ async function findBotChat(bot: string, subject: string, since: number): Promise
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
+  activateWorker(orca)
+}
+
+export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync): void {
   const disposables: Disposable[] = []
   const gitCache = new Map<string, { status: GitRepoStatus | null; checkedAt: number }>()
   const branchCache = new Map<string, { branches: ScannedLocalBranch[]; checkedAt: number }>()
   let inFlightRefresh: Promise<DashboardSnapshot> | null = null
 
   const windowsSource = loadWindowsSource()
-  const windows = windowsSync(orca.storage, botCommand, (command, previous) => {
+  const windows = syncMirror(orca.storage, botCommand, (command, previous) => {
     if (!windowsSource) throw Error('Windows 同步未配置')
     return collectWindows(command, windowsSource, previous)
   })
   let windowsRefresh: Promise<void> | undefined
   let windowsTimer: ReturnType<typeof setInterval> | undefined
+  const mirrorLocationsKey = 'requirementMirrorLocationsV1'
+  type LocalLocations = NonNullable<NonNullable<DashboardSnapshot['windows']>['localLocations']>
+  let mirrorLocations: Record<string,LocalLocations> = {}
+  const locationsReady = orca.storage.get(mirrorLocationsKey).then(raw => {
+    if (raw != null && !isRecord(raw)) throw Error('无法读取同步需求的本机开发位置')
+    mirrorLocations = (raw || {}) as typeof mirrorLocations
+  })
+  function localMirror() {
+    const m = windows.mirror
+    return m && {...m,localLocations:mirrorLocations[JSON.stringify([m.hostId,m.installationId])] || {}}
+  }
+  function pinReferences(refs: FeatureGroup['remoteRefs']) {
+    const mirror = windows.mirror
+    if (!refs?.length) return refs
+    return refs.map(r => {
+      if (r.installationId) return r
+      if (!mirror || mirror.hostId !== r.hostId) throw Error('请刷新 Windows 清单后再保存项目关联')
+      return {...r,installationId:mirror.installationId}
+    })
+  }
+  const policyKey = 'macProjectRulesV1'
+  async function readRules(): Promise<MacRule[]> {
+    const raw = await orca.storage.get(policyKey)
+    if (raw == null) return []
+    if (!Array.isArray(raw) || raw.some(r => !isRecord(r) || typeof r.project !== 'string' || !Array.isArray(r.knownWorkspaces))) throw Error('Mac 项目设置无法读取，请修复本机配置')
+    return raw as MacRule[]
+  }
+  async function scopeSnapshot() {
+    const rules = await readRules()
+    if (!rules.length) return null
+    await Promise.all([windows.ready,locationsReady])
+    return buildSnapshot({cachedOnly:true})
+  }
+  function selectedRoute(feature: FeatureGroup, snapshot: DashboardSnapshot | null, key?: string) {
+    if (!snapshot) return null
+    if (feature.developmentLocation) {
+      const delivery = requirementDelivery(feature,snapshot)
+      if (delivery.problem || (key && key !== delivery.key)) throw Error(delivery.problem || '需求位置已变化，请重新预览')
+      return {...delivery,tab:{key:delivery.key}}
+    }
+    const tabs = featureProjects(feature,snapshot)
+    const explicit = tabs.some(t => t.rule)
+    if (!explicit && !key) return null
+    const tab = key ? tabs.find(t => t.key === key) : tabs.length === 1 ? tabs[0] : null
+    if (!tab) throw Error('项目范围已变化，请选择交接项目并重新预览')
+    const delivery = projectDelivery(tab,snapshot)
+    if (delivery.problem) throw Error(delivery.problem)
+    return {tab,...delivery}
+  }
+  let routeTail = Promise.resolve()
+  function route<T>(operation: () => Promise<T>) {
+    const result = routeTail.then(operation)
+    routeTail = result.then(() => undefined, () => undefined)
+    return result
+  }
+  async function checkWorkspace(workspaceId: string, featureId?: string) {
+    const snapshot = await buildSnapshot({cachedOnly:true})
+    if (!snapshot.macRules?.length && !snapshot.features.some(f => f.developmentLocation) && !mirrorFeatures(snapshot.windows).some(f => f.developmentLocation)) return
+    const ws = snapshot.workspaces[workspaceId]
+    if (!ws) throw Error('工作区身份已失效，请重新选择')
+    if (snapshot.macRules?.some(r => r.machine === 'windows' && isLocalHost(ws.hostId) && (r.repo === ws.projectId || (!r.host && r.project === ws.projectId)))) throw Error('此项目已切到 Windows，请交接 PM-win')
+    const features = [...snapshot.features,...mirrorFeatures(snapshot.windows)]
+    const entries = featureId ? features.filter(f => f.id === featureId) : features.filter(f => f.workspaceIds.includes(workspaceId) ||
+      (f.developmentLocation && (f.branchRefs.some(b => b.projectId === ws.projectId && b.branch === ws.branch) || f.locationMappings?.some(r => r.workspace === workspaceId))))
+    if (featureId && !entries.length) throw Error('需求已失效，请刷新')
+    for (const feature of entries) {
+      if (feature.developmentLocation) {
+        const delivery = requirementDelivery(feature,snapshot)
+        if (delivery.problem || delivery.machine !== 'mac' || !delivery.ids.includes(workspaceId)) throw Error(delivery.problem || '请选择需求指定机器的工作区')
+      }
+      const scope = projectScope(feature,snapshot)
+      if (scope.protectedScope && (scope.problem || !scope.ids.includes(workspaceId))) throw Error(scope.problem || '请选择本次范围内的本机工作区，其他项目请拆分需求')
+    }
+    if (!isLocalHost(ws.hostId) && snapshot.macRules?.some(r => (r.host === ws.hostId && (r.project === ws.projectId || r.knownWorkspaces.includes(ws.id))))) throw Error('仅在 Mac 开发，请选择绑定的本机工作区')
+  }
+  disposables.push(orca.panels.handle('project.macRule', input => route(() => writeState(async () => {
+    const snapshot = await buildSnapshot({cachedOnly:true})
+    const rules = snapshot.macRules || []
+    const remaining = rules.filter(r => r.host !== input.host || r.project !== input.project)
+    if (input.enabled || input.machine) {
+      const previous = rules.find(r => r.host === input.host && r.project === input.project)
+      const mirror = snapshot.windows
+      const ws = input.workspace && snapshot.workspaces[input.workspace]
+      const repo = ws && snapshot.projects.find(p => p.id === ws.projectId && isLocalHost(p.hostId))
+      if (input.workspace && (!ws || !isLocalHost(ws.hostId) || !repo || repo.kind !== 'git' || (!input.host && repo.id !== input.project))) throw Error('请选择有效的本机仓库工作区')
+      if (input.host ? (!mirror || mirror.hostId !== input.host || mirror.installationId !== input.installation || !mirror.projects.some(p => p.id === input.project)) :
+        !snapshot.projects.some(p => p.id === input.project && isLocalHost(p.hostId))) throw Error('项目身份已变化，请重新选择')
+      const inventory: {id:string;projectId?:string|null}[] = input.host ? mirror!.workspaces : Object.values(snapshot.workspaces)
+      const knownWorkspaces = inventory.filter(w => w.projectId === input.project).map(w => w.id)
+      if (input.remoteProject && (!mirror || mirror.hostId !== input.remoteHost || mirror.installationId !== input.remoteInstallation || !mirror.projects.some(p => p.id === input.remoteProject))) throw Error('Windows 项目身份已变化，请刷新')
+      remaining.push({...(input.host && previous?.installation !== input.installation ? {} : previous),host:input.host, project:input.project, installation:input.installation,
+        machine:input.machine || 'mac', ...(ws && repo ? {workspace:ws.id,repo:repo.id,path:repo.path} : {}),
+        ...(input.remoteProject ? {remoteProject:input.remoteProject,remoteHost:input.remoteHost,remoteInstallation:input.remoteInstallation} : {}),
+        knownWorkspaces:[...new Set([...(previous?.knownWorkspaces || []),...knownWorkspaces])]})
+    }
+    await orca.storage.set(policyKey, JSON.parse(JSON.stringify(remaining)))
+    return publishSnapshot()
+  }))))
   const bindingsKey = 'windowsChatBindingsV1'
   let windowsBindings: Record<string, FeatureCrossAgent> = {}
   let bindingsLocked = false
@@ -710,7 +813,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     else if (value != null) throw Error('Windows 会话绑定格式不符')
   }).catch(() => { bindingsLocked = true })
   function windowsFeature(id: string) {
-    const card = mirrorFeatures(windows.mirror).find(f => f.id === id)
+    const card = mirrorFeatures(localMirror()).find(f => f.id === id)
     return card && { ...card, crossAgent: windowsBindings[id] || null }
   }
   async function persistBinding(state: FeatureHubStoredState, entry: FeatureGroup, binding: FeatureCrossAgent) {
@@ -861,6 +964,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   async function buildSnapshot(
     options: { refreshGit?: boolean; stateOverride?: FeatureHubStoredState; cachedOnly?: boolean } = {}
   ): Promise<DashboardSnapshot> {
+    await locationsReady
     const refreshGit = options.refreshGit ?? false
     const [state, projects, wsRes, focusedWorkspaceId] = await Promise.all([
       options.stateOverride ? Promise.resolve(options.stateOverride) : loadState(orca.storage),
@@ -1061,8 +1165,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     return {
-      ...(windows.mirror ? {windows: windows.mirror, windowsBindings} : {}),
+      ...(windows.mirror ? {windows: localMirror(), windowsBindings} : {}),
       ...(windows.error ? {windowsError: windows.error} : {}),
+      macRules: await readRules(),
       batchJobs: copyJobs(),
       features: state.features,
       workspaces,
@@ -1124,7 +1229,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { state: nextState, restoredCount }
   }
 
-  async function resolveFeatureContextTargets(feature: FeatureGroup): Promise<{
+  async function resolveFeatureContextTargets(feature: FeatureGroup, expected?: DashboardSnapshot | null): Promise<{
     targets: ContextRepoTarget[]
     checkedOutTargets: CrossAgentTargetOption[]
     fallbackTargets: CrossAgentTargetOption[]
@@ -1254,6 +1359,17 @@ export default function activate(orca: OrcaWorkerApi): void {
             projectName: project.name,
             branch: mainWs.branch
           })
+        }
+      }
+    }
+
+    if (expected) {
+      for (const id of feature.workspaceIds) {
+        const previous = expected.workspaces[id]
+        const current = wsById.get(id)
+        if (!current || !previous || !isLocalHost(current.hostId) || current.projectId !== previous.projectId ||
+            current.branch !== previous.branch || current.path !== previous.path || !targets.some(t => t.workspaceId === id)) {
+          throw Error('本机工作区身份或分支已变化，请重新绑定并预览')
         }
       }
     }
@@ -1414,7 +1530,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         let nextState: FeatureHubStoredState
         let feature
         try {
-          ;({ state: nextState, feature } = createFeature(current, input))
+          await windows.ready
+          const refs = input.developmentLocation && pinReferences(input.remoteRefs)
+          ;({ state: nextState, feature } = createFeature(current, refs ? {...input,remoteRefs:refs} : input))
         } catch (error) {
           throw workerError('invalid_params', normalizeErrorMessage(error))
         }
@@ -1427,12 +1545,29 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   disposables.push(
-    orca.panels.handle('feature.update', async (input) => {
+    orca.panels.handle('feature.update', input => route(async () => {
       const { nextState, feature } = await writeState(async current => {
+        await Promise.all([windows.ready,locationsReady])
+        const mirror = localMirror()
+        const card = mirror && windowsFeature(input.id)
+        if (card && mirror) {
+          const raw = mirror.cards.find(c => JSON.stringify(['windows',mirror.hostId,c.id]) === input.id)
+          if (!raw || !input.developmentLocation || !['mac','windows'].includes(input.developmentLocation) ||
+              Object.keys(input).some(key => !['id','developmentLocation','locationMappings','installation'].includes(key)) ||
+              input.installation !== mirror.installationId) throw Error('同步需求只可在本机编辑开发位置，请刷新后再试')
+          const group = JSON.stringify([mirror.hostId,mirror.installationId])
+          const patch = {developmentLocation:input.developmentLocation,...(input.locationMappings ? {locationMappings:input.locationMappings} : {})}
+          const next = {...mirrorLocations,[group]:{...mirrorLocations[group],[raw.id]:{...mirrorLocations[group]?.[raw.id],...patch}}}
+          await orca.storage.set(mirrorLocationsKey,JSON.parse(JSON.stringify(next)))
+          mirrorLocations = next
+          return {nextState:current,feature:{...card,...patch}}
+        }
         let nextState: FeatureHubStoredState
         let feature
         try {
-          ;({ state: nextState, feature } = updateFeature(current, input))
+          const previous = current.features.find(f => f.id === input.id)
+          const refs = (input.developmentLocation || previous?.developmentLocation) && pinReferences(input.remoteRefs || previous?.remoteRefs)
+          ;({ state: nextState, feature } = updateFeature(current,refs ? {...input,remoteRefs:refs} : input))
         } catch (error) {
           throw workerError('invalid_params', normalizeErrorMessage(error))
         }
@@ -1445,7 +1580,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       })
       const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
       return { feature, snapshot }
-    })
+    }))
   )
 
   disposables.push(
@@ -1651,6 +1786,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   disposables.push(
     orca.panels.handle('branch.checkout', async (input) => {
+      if (input.featureId && (await loadState(orca.storage)).features.find(f => f.id === input.featureId)?.developmentLocation === 'windows') throw Error('该需求已选择 Windows，不能切换本机分支')
       const projectId = input.projectId?.trim()
       const branch = normalizeBranchName(input.branch)
       if (!projectId || !branch) {
@@ -1730,6 +1866,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
 
       const current = await loadState(orca.storage)
+      if (current.features.find(f => f.id === featureId)?.developmentLocation === 'windows') throw Error('该需求已选择 Windows，不能创建本机工作区')
       if (!current.features.some((f) => f.id === featureId)) {
         throw workerError('invalid_params', `未找到需求: ${featureId}`)
       }
@@ -1779,17 +1916,19 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!input.workspaceId?.trim()) {
         throw workerError('invalid_params', 'workspaceId 不能为空')
       }
+      await checkWorkspace(input.workspaceId,input.featureId)
       const res = await orca.host.call('workspace.open', { workspaceId: input.workspaceId })
       return { opened: Boolean(res.opened) }
     })
   )
 
   disposables.push(
-    orca.panels.handle('agent.launch', async (input) => {
+    orca.panels.handle('agent.launch', (input) => route(async () => {
       if (!input.workspaceId?.trim() || !input.agent?.trim()) {
         throw workerError('invalid_params', 'workspaceId 和 agent 均不能为空')
       }
       const workspaceId = input.workspaceId.trim()
+      await checkWorkspace(workspaceId,input.featureId)
       const surface = normalizeSurfaceParam(input.surface)
       let workspacePath: string | null = null
       if (surface === 'chat') {
@@ -1824,7 +1963,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         fellBackToTerminal: launched.fellBackToTerminal,
         message: launched.message
       }
-    })
+    }))
   )
 
   disposables.push(
@@ -1842,6 +1981,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (input.featureId) {
           const existing = state.features.find(f => f.id === input.featureId)
           if (!existing) throw workerError('invalid_params', `未找到需求: ${input.featureId}`)
+          if (existing.developmentLocation === 'windows') throw Error('该需求已选择 Windows，请使用 Windows 项目关联')
           return existing
         }
         const created = createFeature(state, { name: input.featureName?.trim() || branchName })
@@ -2033,15 +2173,26 @@ export default function activate(orca: OrcaWorkerApi): void {
         throw workerError('invalid_params', 'featureId 不能为空')
       }
       const current = await loadState(orca.storage)
-      const feature = current.features.find((f) => f.id === featureId)
+      await Promise.all([windows.ready,locationsReady])
+      let feature = current.features.find((f) => f.id === featureId) || windowsFeature(featureId)
       if (!feature) {
         throw workerError('invalid_params', `未找到需求: ${featureId}`)
       }
 
+      const snapshot = feature.developmentLocation || input.projectKey ? await buildSnapshot({cachedOnly:true}) : await scopeSnapshot()
+      const selected = selectedRoute(feature,snapshot,input.projectKey)
+      const scope = snapshot && projectScope(feature,snapshot)
+      if (selected) {
+        if (selected.plan) throw Error('请选择 Windows 交接预览')
+        feature = localFeature(feature,selected.ids)
+      } else if (scope?.protectedScope) {
+        if (scope.problem || !scope.ids.length) throw Error(scope.problem || '请设置本机工作区')
+        feature = localFeature(feature,scope.ids)
+      } else if (feature.windowsBranches) throw Error('请预览 Windows 交接')
       const includeGit = input.includeGit ?? true
       const includeConversations = input.includeConversations ?? true
       const { targets, availableTargets, defaultTargetWorkspaceId } =
-        await resolveFeatureContextTargets(feature)
+        await resolveFeatureContextTargets(feature,selected || scope?.protectedScope ? snapshot : null)
 
       const summary = await collectFeatureContext(feature, targets, {
         includeGit,
@@ -2049,6 +2200,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         execOrcaCli: activeOrcaCliExec
       })
       const initialBuilt = buildCrossRepoPrompt(summary, {
+        userPrompt: selected || scope?.protectedScope ? localInstruction : undefined,
         includeGit,
         includeConversations
       })
@@ -2077,7 +2229,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }))
 
   disposables.push(
-    orca.panels.handle('feature.launchCrossAgent', async (input) => {
+    orca.panels.handle('feature.launchCrossAgent', (input) => route(async () => {
       const featureId = input.featureId?.trim()
       const isBot = input.surface === 'bot'
       const botName = input.botName?.trim()
@@ -2088,23 +2240,48 @@ export default function activate(orca: OrcaWorkerApi): void {
       const requestedSurface = isBot ? 'bot' : normalizeSurfaceParam(input.surface)
 
       const current = await loadState(orca.storage)
-      await Promise.all([windows.ready, bindingsReady])
-      const feature = current.features.find((f) => f.id === featureId) || windowsFeature(featureId)
+      await Promise.all([windows.ready, bindingsReady,locationsReady])
+      let feature = current.features.find((f) => f.id === featureId) || windowsFeature(featureId)
       if (!feature) {
         throw workerError('invalid_params', `未找到需求: ${featureId}`)
       }
 
-      if ((feature.windowsBranches || feature.remoteRefs?.length) && (!isBot || !input.hostId ||
+      const snapshotForScope = feature.developmentLocation || input.projectKey ? await buildSnapshot({cachedOnly:true}) : await scopeSnapshot()
+      const selected = selectedRoute(feature,snapshotForScope,input.projectKey)
+      const scope = snapshotForScope && projectScope(feature,snapshotForScope)
+      if (selected) {
+        if (feature.crossAgent || (feature.windowsBranches && bindingsLocked)) throw Error('请先检查并解除原会话绑定')
+        const remote = selected.plan
+        if (!isBot || !input.botId || botName !== (remote ? 'PM-win' : 'PM-mac') ||
+            (remote ? input.hostId !== remote.host || input.scopePreview !== JSON.stringify(remote) || input.targetWorkspaceId :
+              input.hostId || (input.targetWorkspaceId && !selected.ids.includes(input.targetWorkspaceId)))) throw Error('目标机器或 PM 与项目位置不符，请重新预览')
+        if (!remote) feature = localFeature(feature,selected.ids)
+      } else if (scope?.protectedScope) {
+        if (feature.crossAgent) throw Error('需求已有绑定，请先解绑后重新选择交接范围')
+        if (feature.windowsBranches && bindingsLocked) throw Error('请解锁钥匙串后重启插件')
+        if (input.hostId) {
+          if (input.targetWorkspaceId) throw Error('请清除残留目标工作区并重新预览')
+          const plan = remotePlan(feature,snapshotForScope!)
+          if (!isBot || !plan || input.hostId !== plan.host || JSON.stringify(plan) !== input.scopePreview) throw Error('该需求包含仅在 Mac 开发的项目，请核对本次 Windows 范围或拆分需求')
+        } else {
+          if (scope.problem || !scope.ids.length || (input.targetWorkspaceId && !scope.ids.includes(input.targetWorkspaceId))) throw Error(scope.problem || '请选择本次范围内的本机工作区')
+          if (isBot && !input.botId) throw Error('请重新选择本机 Bot')
+          feature = localFeature(feature,scope.ids)
+        }
+      }
+      if (!selected && (feature.windowsBranches || feature.remoteRefs?.length) && (!isBot || !input.hostId ||
           input.hostId !== windows.mirror?.hostId || feature.remoteRefs?.some(r => r.hostId !== input.hostId))) {
         throw workerError('invalid_params', 'Windows 关联只能交接至原配对主机')
       }
       if (isBot && (input.hostId || input.botId)) {
-        const candidates = (await listBots()).filter(b => b.hostId === input.hostId && b.id === input.botId)
+        const bots = await listBots()
+        if (selected && bots.filter(b => b.hostId === input.hostId && b.name === botName && !b.paused).length !== 1) throw Error('目标 PM 不可用或存在同名实例，请检查配置')
+        const candidates = bots.filter(b => b.hostId === input.hostId && b.id === input.botId)
         const target = candidates[0]
         if (candidates.length !== 1 || target.paused || target.name !== botName) {
           throw workerError('action_failed', '目标 Bot 离线、已暂停或身份已变化，请重新选择')
         }
-        if (feature.windowsBranches || feature.remoteRefs?.length) {
+        if (selected?.plan || feature.windowsBranches || feature.remoteRefs?.length) {
           if (target.hostInstallationId !== windows.mirror?.installationId) throw workerError('action_failed', 'Windows 安装身份已变化')
           if (feature.windowsBranches && bindingsLocked) throw workerError('action_failed', 'Windows 会话绑定暂不可读，请解锁钥匙串并重启插件')
         }
@@ -2113,17 +2290,22 @@ export default function activate(orca: OrcaWorkerApi): void {
           const result = await writeState(async latest => {
             const entry = latest.features.find(f => f.id === featureId) || windowsFeature(featureId)
             if (!entry || entry.crossAgent) throw workerError('action_failed', '需求已有绑定或已删除，请刷新')
+            const fresh = selected ? await buildSnapshot({cachedOnly:true}) : await scopeSnapshot()
+            const guarded = fresh && projectScope(entry,fresh).protectedScope
+            const plan = selected ? selectedRoute(entry,fresh,selected.tab.key)?.plan : guarded && fresh ? remotePlan(entry,fresh) : null
+            if ((guarded || input.scopePreview) && (!plan || plan.host !== hostId || input.scopePreview !== JSON.stringify(plan))) throw Error('项目范围已变化，请重新预览或拆分需求')
+            const subject = plan?.subject || entry.name
             const { chats: before } = await botCommand(['bot', 'chats', '--bot', target.id, '--environment', hostId], 5000)
-            const pendingChat = { subject: entry.name, existingIds: remoteChatIds(before, entry.name) }
+            const pendingChat = { subject, existingIds: remoteChatIds(before, subject) }
             const launchedAt = Date.now()
-            const crossAgent: FeatureCrossAgent = { surface: 'bot', hostId, botId: target.id, botName: target.name, pendingChat,
+            const crossAgent: FeatureCrossAgent = { surface: 'bot', hostId, ...(selected ? {projectKey:selected.tab.key} : {}), ...(plan ? {approvedScope:JSON.stringify(plan)} : {}), botId: target.id, botName: target.name, pendingChat,
               chatId: null, workspaceId: '', terminalId: null, agent, launchedAt, hostWorkspaceName: target.hostName || hostId }
             let updated = await persistBinding(latest, entry, crossAgent)
             const caller = process.env.ORCA_AGENT_SESSION_ID || process.env.ORCA_TERMINAL_HANDLE ? [] : ['--from', 'FH']
             try {
               await botCommand(['orchestration', 'send', ...caller, '--on', hostId, '--to', `bot:${target.id}`,
-                '--chat', 'new', '--type', 'handoff', '--subject', entry.name,
-                '--body', input.userPrompt?.trim() || entry.name], 20000)
+                '--chat', 'new', '--type', 'handoff', '--subject', subject,
+                '--body', plan?.body || input.userPrompt?.trim() || entry.name], 20000)
             } catch {
               throw workerError('action_failed', `未确认送达，请先在 ${target.hostName} 的 ${target.name} 查看「${entry.name}」。已保留绑定，请勿重复发送。`)
             }
@@ -2146,10 +2328,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       const includeGit = input.includeGit ?? true
       const includeConversations = input.includeConversations ?? true
-      const userPrompt = input.userPrompt?.trim() || undefined
+      const userPrompt = [(selected || scope?.protectedScope) && localInstruction,input.userPrompt?.trim()].filter(Boolean).join("\n") || undefined
 
       const { targets, checkedOutTargets, fallbackTargets, wsById } =
-        await resolveFeatureContextTargets(feature)
+        await resolveFeatureContextTargets(feature,selected || scope?.protectedScope ? snapshotForScope : null)
 
       const requestedTargetId = input.targetWorkspaceId?.trim() || null
       const targetWorkspaceId =
@@ -2177,6 +2359,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
       async function bind(crossAgent: FeatureCrossAgent) {
         return writeState(async latest => {
+          const card = windowsFeature(featureId)
+          if (card) return {...await persistBinding(latest,card,crossAgent),state:latest}
           const updated = setFeatureCrossAgent(latest, featureId, crossAgent)
           await saveState(orca.storage, updated.state)
           return updated
@@ -2192,7 +2376,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         ], 10000)
         const chatId = await findBotChat(input.botId || botName, feature.name, launchedAt)
         const crossAgent: FeatureCrossAgent = {
-          surface: 'bot', ...(input.botId ? { botId: input.botId } : {}), botName, chatId, agent, launchedAt, contextFilePath,
+          surface: 'bot', ...(selected ? {projectKey:selected.tab.key} : {}), ...(input.botId ? { botId: input.botId } : {}), botName, chatId, agent, launchedAt, contextFilePath,
           workspaceId: targetWorkspaceId ?? '', hostWorkspaceName: botName, terminalId: null
         }
         const updated = await bind(crossAgent)
@@ -2272,17 +2456,17 @@ export default function activate(orca: OrcaWorkerApi): void {
         message,
         snapshot
       }
-    })
+    }))
   )
 
   disposables.push(
-    orca.panels.handle('feature.focusCrossAgent', async (input) => {
+    orca.panels.handle('feature.focusCrossAgent', (input) => route(async () => {
       const featureId = input.featureId?.trim()
       if (!featureId) {
         throw workerError('invalid_params', 'featureId 不能为空')
       }
       const current = await loadState(orca.storage)
-      await Promise.all([windows.ready, bindingsReady])
+      await Promise.all([windows.ready, bindingsReady,locationsReady])
       const feature = current.features.find((f) => f.id === featureId) || windowsFeature(featureId)
       if (!feature) {
         throw workerError('invalid_params', `未找到需求: ${featureId}`)
@@ -2292,12 +2476,28 @@ export default function activate(orca: OrcaWorkerApi): void {
         throw workerError('action_failed', '该需求尚未绑定跨仓智能体会话')
       }
 
+      if (input.projectKey && input.projectKey !== crossAgent.projectKey) throw Error('原会话属于其他项目范围，请解绑后重新预览')
+      const snapshotForFocus = feature.developmentLocation || crossAgent.projectKey ? await buildSnapshot({cachedOnly:true}) : await scopeSnapshot()
+      const selected = selectedRoute(feature,snapshotForFocus,crossAgent.projectKey)
+      if (feature.developmentLocation && selected?.tab.key !== crossAgent.projectKey) throw Error('开发位置已变化，请解除旧会话绑定')
+      if (selected && (selected.plan ? crossAgent.hostId !== selected.plan.host || crossAgent.approvedScope !== JSON.stringify(selected.plan) :
+        crossAgent.hostId || !selected.ids.includes(crossAgent.workspaceId) || crossAgent.botName !== 'PM-mac')) throw Error('项目位置已变化，请解绑后重新预览')
+      if (selected && !selected.plan) {
+        const bots = (await listBots()).filter(b => !b.hostId && !b.paused && b.id === crossAgent.botId && b.name === 'PM-mac')
+        if (bots.length !== 1) throw Error('原本机 PM 不可用，请检查绑定')
+      }
+      if (!selected && snapshotForFocus && projectScope(feature,snapshotForFocus).protectedScope) {
+        const scope = projectScope(feature,snapshotForFocus)
+        const plan = remotePlan(feature,snapshotForFocus)
+        if (crossAgent.hostId ? (!plan || crossAgent.approvedScope !== JSON.stringify(plan)) :
+          (scope.problem || !scope.ids.includes(crossAgent.workspaceId))) throw Error('原绑定已失效，请解绑并重新选择本次交接范围')
+      }
       if (crossAgent.surface === 'bot') {
         const { botName } = crossAgent
         let chatId = crossAgent.chatId
         if (crossAgent.hostId) {
           const target = (await listBots()).find(b => b.hostId === crossAgent.hostId && b.id === crossAgent.botId)
-          if (!target || ((feature.windowsBranches || feature.remoteRefs?.length) && target.hostInstallationId !== windows.mirror?.installationId)) throw workerError('action_failed', '原配对主机或 Bot 不可用，请检查连接')
+          if (!target || (selected?.plan && (target.hostInstallationId !== selected.plan.installation || target.name !== 'PM-win' || target.paused)) || ((feature.windowsBranches || feature.remoteRefs?.length) && target.hostInstallationId !== windows.mirror?.installationId)) throw workerError('action_failed', '原配对主机或 Bot 不可用，请检查连接')
           const where = `${target.hostName} → ${target.name} →「${feature.name}」`
           if (!chatId && crossAgent.pendingChat) {
             chatId = await locateRemoteChat(crossAgent.hostId, target.id, crossAgent.pendingChat)
@@ -2359,7 +2559,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         fellBackToWorkspace: true,
         message: `原会话终端已关闭或不可聚焦，已切回宿主工作区「${crossAgent.hostWorkspaceName}」`
       }
-    })
+    }))
   )
 
   disposables.push(
@@ -2369,6 +2569,16 @@ export default function activate(orca: OrcaWorkerApi): void {
         throw workerError('invalid_params', 'featureId 不能为空')
       }
       const { nextState, feature } = await writeState(async current => {
+        await Promise.all([bindingsReady,windows.ready])
+        const mirrorCard = windowsFeature(featureId)
+        if (mirrorCard) {
+          if (bindingsLocked) throw Error('请解锁钥匙串后重启插件')
+          const next = {...windowsBindings}
+          delete next[featureId]
+          await orca.storage.set(bindingsKey,await mirrorCipher('seal',JSON.stringify(next)))
+          windowsBindings = next
+          return {nextState:current,feature:{...mirrorCard,crossAgent:null}}
+        }
         let nextState: FeatureHubStoredState
         let feature: FeatureGroup
         try {

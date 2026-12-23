@@ -47,6 +47,7 @@ import type {
   FeatureContextPreview,
   FeatureGroup,
   FeatureCrossAgent,
+  RelayPreview,
   FeatureStatus,
   LocalBranchSnapshot,
   ProjectSnapshot,
@@ -532,6 +533,89 @@ async function handleLaunchCrossAgentSubmit(featureId: string): Promise<void> {
       title: res.message || `已交给 Bot · ${bot.name}`
     })
   }
+}
+
+type RelayForm = {
+  id: string
+  preview: RelayPreview
+  stale?: boolean
+  expanded: boolean
+  confirmed: boolean
+  task: string
+}
+const relayForm = atom<RelayForm | null>('relay.form', null)
+
+function relayCard(feature: FeatureGroup, snapshot: DashboardSnapshot, busy: boolean) {
+  const id = feature.id
+  const binding = snapshot.windowsBindings![id]
+  const state = snapshot.relayStates?.[id]
+  const status = state ? {
+    sending: '接力已登记，结果待核验',
+    unknown: '本机受理结果未知',
+    rejected: '本机拒绝了接力',
+    accepted: 'Hermes 已受理，PM-win 送达待核验',
+    delivered: 'PM-win 收件已核实'
+  }[state] : '旧交接待核验'
+  const current = read(relayForm)
+  const form = !state && current?.id === id ? current : null
+  const verify = async () => {
+    if (read(busyAtom)) return
+    if (form) set(relayForm, { ...form, stale: true, confirmed: false })
+    const result = await runAction(() => plugin.request('feature.verifyHandoff', { featureId: id }))
+    if (!result) return
+    set(feedbackAtom, { tone: result.state === 'delivered' ? 'success' : 'warning', title: result.message })
+    set(relayForm, result.preview ? {
+      id, preview: result.preview, expanded: Boolean(form?.expanded), confirmed: false, task: form?.task ?? ''
+    } : null)
+  }
+  return <Box border padding="sm" radius="sm">
+    <Stack gap="sm">
+      <Text size="xs">{binding.hostWorkspaceName + ' · ' + binding.botName}</Text>
+      <Text tone={state === 'delivered' ? 'success' : 'warning'}>{status}</Text>
+      {!form?.expanded ? <Stack gap="xs">
+        <Button size="sm" variant="outline" disabled={busy} onPress={verify}>只读核验交接</Button>
+        {form ? <Button size="sm" disabled={busy} onPress={() => set(relayForm, { ...form, expanded: true })}>
+          确认未送达，重新交接
+        </Button> : null}
+      </Stack> : <Stack gap="sm">
+        <Text weight="semibold">重新交接预览</Text>
+        <Text>本机 Hermes 主会话</Text>
+        <Text>{'转交至 ' + form.preview.host + ' · PM-win 新会话'}</Text>
+        <Text>{'标题：' + form.preview.title}</Text>
+        <Text size="xs">{form.preview.scope.length ? form.preview.scope.join('\n') : '未关联项目，仅限需求分析'}</Text>
+        <Text size="xs" muted>{'关联号 FH-' + form.preview.ticket}</Text>
+        <Textarea label="任务说明" rows={3} value={form.task} disabled={busy}
+          placeholder="仅填写任务描述，勿含路径、凭据或日志"
+          onChange={task => set(relayForm, { ...form, task, confirmed: false })} />
+        {!form.task.trim() ? <Text size="xs" tone="warning">请先填写任务说明，再勾选确认。</Text>
+          : form.task.length > 240 ? <Text size="xs" tone="warning">任务说明不能超过 240 个字符。</Text> : null}
+        <Text size="xs">仅发送上列数据、目标标识和接力规则。原备注、文件、Git 和对话记录不随单发送。</Text>
+        <Text tone="warning">未查到回执仍可能已经送达。请先检查 PM-win 收件记录，重复交接可能导致任务执行两次。</Text>
+        <Text size="xs">{form.stale ? '请重新核验并再次确认。草稿仅保留在当前面板。'
+          : '核验有效至 ' + new Date(form.preview.expires).toLocaleTimeString() + '，过期请重新核验。'}</Text>
+        <Button size="sm" variant="outline" disabled={busy} onPress={verify}>重新只读核验</Button>
+        <Checkbox label="我已核实旧交接未送达" checked={form.confirmed} disabled={busy || Boolean(form.stale)}
+          onChange={confirmed => set(relayForm, { ...form, confirmed })} />
+        <Button tone="accent" size="sm" disabled={busy || Boolean(form.stale) || !form.confirmed || !form.task.trim() || form.task.length > 240}
+          onPress={async () => {
+            const latest = read(relayForm)
+            if (read(busyAtom) || !latest?.confirmed || latest.stale || latest.id !== id ||
+                latest.preview.token !== form.preview.token || latest.task !== form.task) return
+            const result = await runAction(() => plugin.request('feature.confirmRelay', {
+              featureId: id, token: form.preview.token, task: form.task, confirmed: form.confirmed
+            }))
+            if (!result) {
+              set(relayForm, { ...form, stale: true, confirmed: false })
+            } else {
+              set(relayForm, null)
+              acceptSnapshot(result.snapshot)
+              set(feedbackAtom, { tone: 'warning', title: result.message })
+            }
+          }}>确认交给本机 Hermes</Button>
+        <Button size="sm" variant="ghost" disabled={busy} onPress={() => set(relayForm, null)}>取消</Button>
+      </Stack>}
+    </Stack>
+  </Box>
 }
 
 function handoffActions(id: string, binding: FeatureCrossAgent, busy: boolean) {
@@ -2499,6 +2583,7 @@ function renderFeatureList(
 
 // --- Panel Lifecycle ---
 export function setup(ctx: PanelContext): void {
+  set(relayForm, null)
   if (read(activeViewAtom).kind === 'create-feature') closeActiveView()
   ctx.subscriptions.push(
     plugin.on('hub.updated', (next) => {
@@ -2650,7 +2735,11 @@ export default function Panel() {
                         (snapshot.windows?.projects.find(p => p.id === b.projectId)?.name || '已离线项目') + ' · ' + b.branch)].join('\n') || '暂无关联'
                     }</Text>)}
                   {snapshot.windowsBindings?.[f.id]?.hostId && !snapshot.windowsBindings[f.id].chatId
-                    ? handoffActions(f.id, snapshot.windowsBindings[f.id], busy)
+                    ? snapshot.windowsBindings[f.id].pendingChat && !snapshot.windowsBindings[f.id].handoff &&
+                        snapshot.windowsBindings[f.id].surface === 'bot' && snapshot.windowsBindings[f.id].botName === 'PM-win' &&
+                        snapshot.windowsBindings[f.id].botId
+                      ? relayCard(f, snapshot, busy)
+                      : handoffActions(f.id, snapshot.windowsBindings[f.id], busy)
                     : snapshot.windowsBindings?.[f.id] ? <Row gap="xs" wrap>
                       <Button size="xs" disabled={busy} onPress={() => handleFocusCrossAgent(f.id)}>切回已绑定会话</Button>
                       <Button size="xs" disabled={busy} onPress={() => handleClearCrossAgent(f.id)}>解绑并重新选择范围</Button>

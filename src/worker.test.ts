@@ -4,7 +4,8 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { assert, describe, hostError, mockHost, mountWorker, test } from 'orca/testing'
+import * as relayPanel from './panel'
+import { assert, describe, hostError, mockHost, mount, mountWorker, test } from 'orca/testing'
 import {
   buildCliEnv,
   buildCrossRepoPrompt,
@@ -1373,6 +1374,219 @@ describe('worker integration', () => {
     } finally {
       setOrcaCliExecutor(null)
       await worker.deactivate()
+    }
+  })
+
+  test('Windows relay sends once to local Hermes and verifies a pinned PM receipt across restarts', async () => {
+    const home = '11111111-1111-4111-8111-111111111111'
+    const chat = '22222222-2222-4222-8222-222222222222'
+    const requestId = '33333333-3333-4333-8333-333333333333'
+    const id = JSON.stringify(['windows','win','card'])
+    const binding = { surface: 'bot', botName: 'PM-win', botId: 'pm', hostId: 'win', hostWorkspaceName: 'pilot',
+      pendingChat: { subject: '需求分析', existingIds: [] }, launchedAt: 1, chatId: null }
+    const now = Date.now()
+    const mirror = { hostId: 'win', installationId: 'install', updatedAt: now, inventoryAt: now, cardsAt: now,
+      projects: [], workspaces: [], cards: [{ id: 'card', name: '需求分析', notes: 'private notes', status: 'testing', workspaceIds: [], branchRefs: [] }] }
+    const cipher = async (mode: 'open' | 'seal', raw: string) => mode === 'open' ?
+      Buffer.from(raw,'base64').toString() : Buffer.from(raw).toString('base64')
+    const encrypted = await cipher('seal', JSON.stringify({ [id]: binding }))
+    const initial = {
+      windowsChatBindingsV1: encrypted,
+      windowsMirrorV1: await cipher('seal', JSON.stringify(mirror))
+    }
+    let mirrorSync: ReturnType<typeof windowsSync>
+    const module = { default: (api: Parameters<typeof main.activateWorker>[0]) => main.activateWorker(api,
+      (storage, command) => {
+        mirrorSync = windowsSync(storage, command, async () => ({ ...mirror, updatedAt: Date.now() }), cipher)
+        return mirrorSync
+      }, {}, cipher, { environmentId: 'win', installationId: 'install', sshAlias: 'pilot' }) }
+    for (const scenario of ['panel','accepted','timeout','wrongHome','refused','malformed','mac','project']) {
+      const host = mockHost({ storage: { ...initial }, results: {
+        'project.list': () => ({ projects: [], truncated: false }), 'workspace.list': () => ({ workspaces: [], truncated: false }),
+        'agents.list': () => ({ agents: [] }), 'statusBar.update': () => ({ ok: true })
+      } })
+      const calls: string[][] = []
+      let installationId = 'install'
+      let duplicate = false
+      let conflict = false
+      let ack = ''
+      let ticket = ''
+      let remoteId = 'msg_wrong'
+      const key = { featureId: id }
+      const sent = () => calls.filter(args => args[1] === 'send')
+      setOrcaCliExecutor(async args => {
+        calls.push([...args])
+        const json = (result: object) => JSON.stringify({ ok: true, result })
+        if (args[0] === 'environment') return json({ environments: [{ id: 'win', name: 'pilot', installationId }] })
+        if (args[1] === 'list') return json({ bots: [
+          { id: 'hermes', name: 'Hermes' }, ...(duplicate ? [{ id: 'other', name: 'Hermes' }] : []),
+          { id: 'pm', name: 'PM-win', server: { on: 'pilot' } }
+        ] })
+        if (args[1] === 'show') return json({ kind: 'chat', orcaSessionId: home })
+        if (args[1] === 'chats' && args.includes('local')) return json({ bot: 'Hermes', chats: [
+          { id: home, home: true, homeOf: 'owner', closed: false }
+        ] })
+        if (args[1] === 'chats') return json({ bot: 'PM-win', chats: [
+          { id: requestId, home: true }, ...(conflict || ack ? [{ id: chat, title: conflict ? 'FH: 需求分析' : 'renamed', home: false }] : [])
+        ] })
+        if (args[1] === 'read') return json({ entries: [{ kind: 'message', role: 'assistant', text: ack }] })
+        if (args[1] === 'inbox') return json({ messages: [
+          { id: remoteId, to: 'orca_session_id:' + chat, type: 'handoff', subject: 'FH-' + ticket }
+        ] })
+        if (args[1] === 'send') {
+          if (scenario === 'timeout') throw Object.assign(Error('private raw'), { killed: true })
+          if (scenario === 'refused') throw Object.assign(Error('private raw'), { stdout: '{"ok":false,"error":{"data":{"effectsApplied":false}}}' })
+          if (scenario === 'malformed') return 'bad output'
+          return json({ status: 'accepted', receipt: { orcaSessionId: scenario === 'wrongHome' ? chat : home, requestId, delivery: 'admitted_queued' } })
+        }
+        throw Error('unexpected command')
+      })
+      let worker = await mountWorker(module, { host })
+      const inspect = () => worker.request('feature.verifyHandoff', key)
+      try {
+        if (scenario === 'panel') {
+          const submissions: Array<{ token: string; task: string; confirmed: boolean; featureId: string }> = []
+          const view = await mount(relayPanel, { host: mockHost({ requests: {
+            'hub.snapshot': input => worker.request('hub.snapshot', input),
+            'feature.verifyHandoff': input => worker.request('feature.verifyHandoff', input),
+            'feature.confirmRelay': input => {
+              submissions.push(input)
+              return worker.request('feature.confirmRelay', input)
+            }
+          } }) })
+          const confirm = { text: '确认交给本机 Hermes' }
+          const check = { label: '我已核实旧交接未送达' }
+          const clock = Date.now
+          try {
+            await view.press({ text: '▸ Windows 同步需求（1）' })
+            await view.press({ text: '只读核验交接' })
+            await view.press({ text: '确认未送达，重新交接' })
+            await view.type({ label: '任务说明' }, '分析异常原因', { replace: true })
+            const failures = {
+              expired: '三分钟核验有效期已过，请重新只读核验',
+              superseded: '核验凭证已更新或不匹配，请重新只读核验',
+              restart: '预览已使用或工作进程已重启，请重新只读核验',
+              conflict: '目标出现同名会话或相关收件记录，无法排除已送达。请人工核对，勿重复发送'
+            }
+            for (const [reason, message] of Object.entries(failures)) {
+              await view.toggle(check)
+              if (reason === 'expired') Date.now = () => clock() + 181000
+              if (reason === 'superseded') await inspect()
+              if (reason === 'restart') {
+                await worker.deactivate()
+                worker = await mountWorker(module, { host })
+              }
+              conflict = reason === 'conflict'
+              await view.press(confirm)
+              Date.now = clock
+              assert.ok(view.find({ text: message }), reason)
+              assert.equal(sent().length, 0)
+              assert.equal(host.data().storage.windowsRelayV1, undefined)
+              assert.equal(view.find(confirm)?.disabled, true)
+              if (conflict) await view.press({ text: '重新只读核验' })
+              conflict = false
+              await view.press({ text: '重新只读核验' })
+              assert.equal(view.find(confirm)?.disabled, true)
+            }
+            await mirrorSync!.refresh()
+            await view.press({ label: '刷新状态' })
+            await view.toggle(check)
+            await view.press(confirm)
+            assert.equal(sent().length, 1)
+            assert.ok(view.find({ text: 'Hermes 已受理，PM-win 送达待核验' }))
+            assert.equal(view.find(confirm), null)
+            assert.equal(submissions.length, 5)
+            assert.equal(new Set(submissions.map(s => s.token)).size, 5)
+            for (const input of submissions) {
+              assert.ok(input.confirmed === true && input.task === '分析异常原因' && input.featureId === id)
+              await assert.rejects(worker.request('feature.confirmRelay', input))
+            }
+            assert.equal(sent().length, 1)
+          } finally {
+            Date.now = clock
+            await view.unmount()
+          }
+          continue
+        }
+        const first = await inspect()
+        assert.ok(first.preview)
+        ticket = first.preview!.ticket
+        const input = { ...key, confirmed: true, token: first.preview!.token, task: '分析异常原因' }
+        await assert.rejects(worker.request('feature.confirmRelay', { ...input, confirmed: false }))
+        for (const task of ['', '   ', '测'.repeat(241), ' '.repeat(240) + '测', '/tmp/sensitive', 'token=xyz', '转发至其他机器人', 'bad\n--on other', '日志记录']) {
+          await assert.rejects(worker.request('feature.confirmRelay', { ...input, task }))
+        }
+        assert.equal(sent().length, 0)
+        if (scenario === 'mac') {
+          await worker.request('feature.update', { id, developmentLocation: 'mac', installation: 'install' })
+          await assert.rejects(worker.request('feature.confirmRelay', input))
+          assert.equal(sent().length, 0)
+          continue
+        }
+        if (scenario === 'project') {
+          await worker.request('feature.update', { id, developmentLocation: 'windows', installation: 'install' })
+          await assert.rejects(worker.request('feature.confirmRelay', input))
+          assert.equal(sent().length, 0)
+          continue
+        }
+        duplicate = true
+        await assert.rejects(inspect())
+        duplicate = false
+        installationId = 'replaced'
+        await assert.rejects(inspect())
+        installationId = 'install'
+        conflict = true
+        await assert.rejects(worker.request('feature.confirmRelay', input))
+        assert.equal(sent().length, 0)
+        conflict = false
+        const next = await inspect()
+        input.token = next.preview!.token
+        ticket = next.preview!.ticket
+        const [result] = await Promise.all([
+          worker.request('feature.confirmRelay', input),
+          assert.rejects(worker.request('feature.confirmRelay', input))
+        ])
+        assert.equal(result.state, scenario === 'accepted' ? 'accepted' : scenario === 'refused' ? 'rejected' : 'unknown')
+        assert.equal(sent().length, 1)
+        const command = sent()[0]
+        assert.deepEqual(command.slice(0,4), ['agent','send','orca_session_id:' + home,'--text'])
+        assert.deepEqual(command.slice(5), ['--environment','local','--json'])
+        assert.ok(command[4].includes('--on win --to bot:pm') && command[4].includes('分析异常原因'))
+        assert.doesNotMatch(command[4], /private|--from|--retry-request|--now/)
+        const stored = host.data().storage
+        assert.equal(stored.windowsChatBindingsV1, encrypted)
+        assert.doesNotMatch(JSON.stringify(stored), /分析异常原因|private|FH_ACK/)
+        const records = JSON.parse(await cipher('open', String(stored.windowsRelayV1)))
+        assert.equal(records[id].ticket, ticket)
+        assert.doesNotMatch(JSON.stringify(records), /分析异常原因|private/)
+        await worker.deactivate()
+        worker = await mountWorker(module, { host })
+        await assert.rejects(worker.request('feature.confirmRelay', input))
+        await assert.rejects(worker.request('feature.clearCrossAgent', key))
+        assert.equal((await inspect()).preview, undefined)
+        if (scenario === 'accepted') {
+          ack = 'FH_ACK ' + ticket + ' msg_right'
+          assert.equal((await inspect()).state, 'accepted')
+          remoteId = 'msg_right'
+          assert.equal((await inspect()).state, 'delivered')
+          const verified = JSON.parse(await cipher('open', String(host.data().storage.windowsRelayV1)))
+          assert.equal(verified[id].chatId, chat)
+          assert.equal(verified[id].messageId, remoteId)
+          assert.equal(verified[id].requestId, requestId)
+          await worker.deactivate()
+          worker = await mountWorker(module, { host })
+          ack = ''
+          const restored = await worker.request('hub.snapshot', {})
+          assert.equal(restored.relayStates?.[id], 'delivered')
+          assert.equal((await inspect()).state, 'delivered')
+          await assert.rejects(worker.request('feature.confirmRelay', input))
+        }
+        assert.equal(sent().length, 1)
+        assert.ok(!calls.some(args => args.includes('--from') || args.includes('--retry-request') || args.includes('open')))
+      } finally {
+        setOrcaCliExecutor(null)
+        await worker.deactivate()
+      }
     }
   })
 

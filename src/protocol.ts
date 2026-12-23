@@ -37,6 +37,17 @@ export type RemoteHandoff = {
   code?: string
 }
 
+export type RelayPreview = {
+  expires: number
+  token: string
+  host: string
+  title: string
+  scope: string[]
+  ticket: string
+}
+
+export type RelayState = 'sending' | 'unknown' | 'accepted' | 'rejected' | 'delivered'
+
 export interface FeatureCrossAgent {
   workspaceId: string
   terminalId: string | null
@@ -195,6 +206,7 @@ export type DashboardSnapshot = {
   windows?: WindowsMirror
   windowsError?: string
   windowsBindings?: Record<string, FeatureCrossAgent>
+  relayStates?: Record<string, RelayState>
   batchJobs?: BatchJob[]
   features: FeatureGroup[]
   workspaces: Record<string, WorkspaceSnapshot>
@@ -438,7 +450,11 @@ declare module 'orca' {
     }
     'feature.verifyHandoff': {
       input: { featureId: string }
-      output: { state: RemoteHandoff['state']; message: string }
+      output: { state: RemoteHandoff['state']; message: string; preview?: RelayPreview }
+    }
+    'feature.confirmRelay': {
+      input: { featureId: string; token: string; task: string; confirmed: boolean }
+      output: { state: RelayState; message: string; snapshot: DashboardSnapshot }
     }
     'feature.focusCrossAgent': {
       input: { featureId: string; projectKey?: string }

@@ -139,6 +139,61 @@ function buildMockSnapshot(overrides: Partial<DashboardSnapshot> = {}): Dashboar
 }
 
 describe('panel UI', () => {
+  test('Windows card requires verification, editable preview and explicit confirmation', async () => {
+    const id = JSON.stringify(['windows', 'pilot', 'card'])
+    const snapshot = buildMockSnapshot({
+      windows: {
+        hostId: 'pilot', installationId: 'install', updatedAt: 1, projects: [], workspaces: [],
+        cards: [{ id: 'card', name: '需求分析', status: 'testing', notes: 'private content', branchRefs: [], workspaceIds: [] }]
+      },
+      windowsBindings: { [id]: {
+        surface: 'bot', agent: 'codex', hostId: 'pilot', hostWorkspaceName: 'pilot', botId: 'pm', botName: 'PM-win',
+        launchedAt: 1, workspaceId: '', terminalId: null, pendingChat: { subject: '需求分析', existingIds: [] }
+      } }
+    })
+    const calls: unknown[] = []
+    const view = await mount(panel, { host: mockHost({ requests: {
+      'hub.snapshot': () => snapshot,
+      'feature.verifyHandoff': () => ({ state:'unknown' as const, message:'待核验',
+        preview: { expires: Date.now() + 180000, token: 'opaque', ticket: 'ticket', title: '需求分析', host: 'pilot', scope: [] } }),
+      'feature.confirmRelay': input => {
+        calls.push(input)
+        return { state:'accepted' as const, message:'Hermes 已受理', snapshot:{ ...snapshot, relayStates: { [id]: 'accepted' as const } } }
+      }
+    } }) })
+    const preview = { text: '确认未送达，重新交接' }
+    const confirm = { text: '确认交给本机 Hermes' }
+    assert.equal(view.find(preview), null)
+    await view.press({ text: '▸ Windows 同步需求（1）' })
+    assert.ok(view.find({ text: '跨项目需求管家' }))
+    for (const cancel of [true, false]) {
+      await view.press({ text: '只读核验交接' })
+      await view.press(preview)
+      assert.ok(view.find({ text: '转交至 pilot · PM-win 新会话' }))
+      assert.equal(view.find(confirm)?.disabled, true)
+      assert.ok(view.find({ text: '请先填写任务说明，再勾选确认。' }))
+      await view.type({ label: '任务说明' }, '分析异常原因', { replace: true })
+      assert.equal(view.find(confirm)?.disabled, true)
+      await view.toggle({ label: '我已核实旧交接未送达' })
+      assert.equal(view.find(confirm)?.disabled, false)
+      if (cancel) {
+        await view.type({ label: '任务说明' }, ' ', { replace: true })
+        assert.equal(view.find(confirm)?.disabled, true)
+        await view.type({ label: '任务说明' }, '分析异常原因', { replace: true })
+        assert.equal(view.find(confirm)?.disabled, true)
+      }
+      assert.equal(calls.length, 0)
+      if (cancel) await view.press({ text: '取消' })
+    }
+    await view.press(confirm)
+    assert.deepEqual(calls, [{ featureId: id, token: 'opaque', task: '分析异常原因', confirmed: true }])
+    assert.equal(view.find(preview), null)
+    assert.equal(view.find(confirm), null)
+    assert.ok(view.find({ text: 'Hermes 已受理，PM-win 送达待核验' }))
+    assert.deepEqual(view.errors, [])
+    await view.unmount()
+  })
+
   test('Windows pending bindings expose only read-only verification, including legacy cards', async () => {
     const id = JSON.stringify(['windows', 'pilot', 'card'])
     const snapshot = buildMockSnapshot({

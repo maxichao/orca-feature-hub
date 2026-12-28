@@ -202,6 +202,7 @@ export type BatchJob = {
 }
 
 export type DashboardSnapshot = {
+  localPlatform?: string
   macRules?: import('./mac-policy').MacRule[]
   windows?: WindowsMirror
   windowsError?: string

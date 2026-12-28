@@ -139,6 +139,41 @@ function buildMockSnapshot(overrides: Partial<DashboardSnapshot> = {}): Dashboar
 }
 
 describe('panel UI', () => {
+  test('labels inferred local projects using the Orca host platform', async () => {
+    const cases = [
+      ['win32', 'Windows 本机'], ['darwin', 'Mac 本机'], ['linux', '本机'], [undefined, '本机']
+    ] as const
+    for (const [localPlatform, label] of cases) {
+      const snapshot = buildMockSnapshot(localPlatform === undefined ? {} : { localPlatform })
+      const view = await mount(panel, { host: mockHost({ requests: { 'hub.snapshot': () => snapshot } }) })
+      assert.ok(view.find({ type: 'Badge', text: label }), `Expected ${label} on ${localPlatform}`)
+      await view.unmount()
+    }
+  })
+
+  test('keeps explicit locations, remote Windows and mixed locations distinct from Windows local', async () => {
+    const snapshot = buildMockSnapshot({ localPlatform: 'win32' })
+    const base = { ...snapshot.features[0], workspaceIds: [], mrLinks: [] }
+    const remoteRefs = [{ hostId: 'paired', kind: 'project' as const, id: 'p-remote' }]
+    snapshot.features = [
+      { ...base, id: 'explicit-mac', name: '显式 Mac', developmentLocation: 'mac' },
+      { ...base, id: 'explicit-windows', name: '显式 Windows', developmentLocation: 'windows' },
+      { ...base, id: 'remote', name: '远端项目', remoteRefs },
+      { ...base, id: 'mixed', name: '本机和远端', workspaceIds: ['ws-pay'], remoteRefs },
+      { ...base, id: 'rule-mac', name: '项目规则指定 Mac', workspaceIds: ['ws-order'] },
+      { ...base, id: 'unset', name: '未关联项目' }
+    ]
+    snapshot.macRules = [{ host: null, project: 'p-order', knownWorkspaces: ['ws-order'] }]
+    const view = await mount(panel, { host: mockHost({ requests: { 'hub.snapshot': () => snapshot } }) })
+    const badgeCount = (text: string) => view.findAll({ type: 'Badge', text }).length
+    assert.equal(badgeCount('Mac 本机'), 2)
+    assert.equal(badgeCount('Windows'), 2)
+    assert.equal(badgeCount('混合位置'), 1)
+    assert.equal(badgeCount('未指定位置'), 1)
+    assert.equal(badgeCount('Windows 本机'), 0)
+    await view.unmount()
+  })
+
   test('Windows card requires verification, editable preview and explicit confirmation', async () => {
     const id = JSON.stringify(['windows', 'pilot', 'card'])
     const snapshot = buildMockSnapshot({

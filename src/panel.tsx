@@ -1180,12 +1180,17 @@ function acceptSnapshot(next: DashboardSnapshot) {
   set(snapshotAtom,next)
 }
 
+function projectLocationLabel(tab: ReturnType<typeof featureProjects>[number], platform?: string) {
+  if (tab.machine === 'windows') return 'Windows'
+  if (tab.rule || platform === 'darwin') return 'Mac 本机'
+  return platform === 'win32' ? 'Windows 本机' : '本机'
+}
+
 function locationLabel(f: FeatureGroup, s: DashboardSnapshot) {
   if (f.developmentLocation) return f.developmentLocation === 'mac' ? 'Mac 本机' : 'Windows'
-  const machines = new Set(featureProjects(f,s).map(t => t.machine))
-  if (machines.size > 1) return '混合位置'
-  if (!machines.size) return f.windowsBranches ? 'Windows' : '未指定位置'
-  return machines.has('mac') ? 'Mac 本机' : 'Windows'
+  const labels = new Set(featureProjects(f,s).map(t => projectLocationLabel(t,s.localPlatform)))
+  if (labels.size > 1) return '混合位置'
+  return labels.values().next().value ?? (f.windowsBranches ? 'Windows' : '未指定位置')
 }
 
 function renderLocation(busy:boolean) {
@@ -2059,7 +2064,7 @@ function renderCrossAgentDrawer(feature: FeatureGroup, busy: boolean) {
         </Button>
       </Row>
 
-      {!feature.developmentLocation && snapshot && featureProjects(feature,snapshot).some(p => p.rule) ? <Select label="交接项目" value={tab?.key || ''} options={featureProjects(feature,snapshot).map(p => ({value:p.key,label:p.name + ' · ' + (p.machine === 'mac' ? 'Mac 本机' : 'Windows')}))} onChange={key => {
+      {!feature.developmentLocation && snapshot && featureProjects(feature,snapshot).some(p => p.rule) ? <Select label="交接项目" value={tab?.key || ''} options={featureProjects(feature,snapshot).map(p => ({value:p.key,label:p.name + ' · ' + projectLocationLabel(p,snapshot.localPlatform)}))} onChange={key => {
         update(legacyProjectSelection,old => ({...old,[feature.id]:key}))
         set(crossPreviewAtom,null)
         set(crossUserPromptAtom,'')

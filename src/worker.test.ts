@@ -864,6 +864,7 @@ describe('worker integration', () => {
 
     // Apply auto-group into new feature
     const snapshot = await worker.request('hub.snapshot', { refreshGit: false })
+    assert.equal(snapshot.localPlatform, process.platform)
     assert.equal(snapshot.autoGroups[0].key, 'order-sync')
     assert.equal(snapshot.autoGroups[0].workspaceIds.length, 2)
 

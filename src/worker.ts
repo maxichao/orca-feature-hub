@@ -1474,6 +1474,7 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
     }
 
     return {
+      localPlatform: process.platform,
       ...(windows.mirror ? {windows: localMirror(), windowsBindings} : {}),
       relayStates: Object.fromEntries(Object.entries(relays).map(([id, record]) => [id, record.state])),
       ...(windows.error ? {windowsError: windows.error} : {}),

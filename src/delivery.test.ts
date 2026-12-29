@@ -135,6 +135,19 @@ test('background defaults to no Git writes; release partial failure retries expl
   assert.equal(f.cards()[id].snapshot?.proof.length, 2)
 })
 
+test('legacy cards can be taken over idempotently from verified commits without dispatch', async () => {
+  const f = fixture()
+  const rows = draft(f.context.candidates).map((row, index) => ({...row, commit}))
+  const first = await f.board.handle({id, action: 'takeover', confirmation: '接管', rows})
+  assert.equal(first.card?.projects.length, 2)
+  assert.equal(f.sends.length, 0)
+  assert.match(first.card?.takeover?.fingerprint ?? '', /^takeover:/)
+  const releasePlan = await f.board.handle({id, action: 'preview', target: 'release'})
+  assert.equal(releasePlan.plan?.rows.length, 2)
+  const second = await f.board.handle({id, action: 'takeover', confirmation: '接管', rows})
+  assert.equal(second.card?.takeover?.fingerprint, first.card?.takeover?.fingerprint)
+})
+
 test('rejects reports copied across sessions or with an unrelated latest turn', () => {
   const base = {orcaSessionId: 'chat-1', kind: 'chat', state: 'done', entries: [
     {kind: 'message', role: 'user', text: 'FH-DELIVERY unique'},

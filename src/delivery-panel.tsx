@@ -1,5 +1,5 @@
 import { atom, Badge, Box, Button, Callout, Checkbox, Input, plugin, read, Row, Select, set, Stack, Text, Textarea } from 'orca'
-import type { DeliveryAction, DeliveryDraft, DeliveryView } from './delivery'
+import type { DeliveryAction, DeliveryDraft, DeliveryTakeoverRow, DeliveryView } from './delivery'
 import { acceptedFingerprint, dispatchKey, evidenceFingerprint, evidenceLifetime, missingDispatch } from './delivery'
 import type { FeatureGroup } from './protocol'
 
@@ -9,6 +9,7 @@ const openCard = atom('delivery.open', '')
 const selectedTab = atom<Tab>('delivery.tab', '交付进度')
 const viewAtom = atom<DeliveryView | null>('delivery.view', null)
 const scopeDraft = atom<DeliveryDraft[]>('delivery.draft', [])
+const takeoverDraft = atom<DeliveryTakeoverRow[]>('delivery.takeover-draft', [])
 const queryAtom = atom('delivery.query', '')
 const confirmAtom = atom('delivery.confirm', '')
 const busyAtom = atom('delivery.busy', false)
@@ -33,13 +34,21 @@ async function run(input: DeliveryAction, resetDraft = false) {
     const view = await plugin.request('delivery.action', input, {timeoutMs: 120000})
     if (read(openCard) !== input.id) return
     set(viewAtom, view)
-    if (resetDraft) set(scopeDraft, drafts(view))
+    if (resetDraft) {
+      set(scopeDraft, drafts(view))
+      set(takeoverDraft, view.card?.projects.map(project => ({key: project.key, task: project.task, acceptance: project.acceptance, commit: view.card?.takeover?.commits[project.key] ?? ''})) ??
+        view.candidates.map(candidate => ({key: candidate.key, task: '', acceptance: '', commit: ''})))
+    }
   } catch (error) { set(errorAtom, error instanceof Error ? error.message : '交付操作未完成') }
   finally { set(busyAtom, false) }
 }
 
 function edit(index: number, patch: Partial<DeliveryDraft>) {
   set(scopeDraft, read(scopeDraft).map((row, i) => i === index ? {...row, ...patch} : row))
+}
+
+function editTakeover(index: number, patch: Partial<DeliveryTakeoverRow>) {
+  set(takeoverDraft, read(takeoverDraft).map((row, i) => i === index ? {...row, ...patch} : row))
 }
 
 export function renderDelivery(feature: Pick<FeatureGroup, 'id' | 'status'>, disabled: boolean) {
@@ -52,6 +61,7 @@ export function renderDelivery(feature: Pick<FeatureGroup, 'id' | 'status'>, dis
     set(selectedTab, '交付进度')
     set(viewAtom, null)
     set(scopeDraft, [])
+    set(takeoverDraft, [])
     set(queryAtom, '')
     return run({id, action: 'view'}, true)
   }}>{opened ? '收起交付' : '交付看板'}</Button>
@@ -91,10 +101,29 @@ export function renderDelivery(feature: Pick<FeatureGroup, 'id' | 'status'>, dis
     {selected === '交付进度' ? <Stack gap="xs">
       <Text size="sm" weight="semibold">{card?.snapshot ? '已归档 · 上线快照已保存' : accepted ? '已确认验收 · 核对上线状态' : passed ? '自测齐全 · 进入联调与验收' : missing ? `${missing} 个仓库待补派` : '需求拆分 → 并行开发 → 联调验收 → 上线归档'}</Text>
       {list(false)}
-      {!card?.projects.length ? <Text size="xs" muted>此卡尚未启用交付范围；原有需求和交接不变。</Text> : text('刷新逐仓进度', 'refresh', archived)}
+      {!card?.projects.length ? <Stack gap="xs">
+        <Text size="xs" muted>此卡尚未启用交付范围。旧卡可在核对逐仓工作区、分支和完整需求提交后接管；范围不完整、提交漂移或证据不足会阻断接管，不会派工或推送。</Text>
+        <Text size="xs" muted>请先在“拆分与派工”核对关联仓库，再使用接管已有需求流程。</Text>
+      </Stack> : text('刷新逐仓进度', 'refresh', archived)}
     </Stack> : null}
     {selected === '拆分与派工' && view ? <Stack gap="xs">
-      {archived ? list(false) : <>
+      {archived ? list(false) : !card?.projects.length ? <>
+        <Text size="xs" muted>旧卡接管只做只读核验。请逐仓填写已有需求提交的完整 SHA；worker 会核对当前工作区、分支和干净状态，核验失败会阻断。</Text>
+        <Input label="搜索交付仓库" value={read(queryAtom)} onChange={value => set(queryAtom, value)} />
+        {view.candidates.map((candidate, index) => {
+          const row = read(takeoverDraft)[index] ?? {key: candidate.key, task: '', acceptance: '', commit: ''}
+          return <Box key={candidate.key} border padding="xs" gap="xs">
+            <Text weight="semibold">{candidate.name}</Text>
+            <Text size="xs">{candidate.branch} · {candidate.workspaceId}</Text>
+            <Input label="已有需求提交（完整 SHA）" value={row.commit} disabled={busy} onChange={commit => editTakeover(index, {commit})} />
+            <Textarea label="负责范围" rows={2} value={row.task} disabled={busy} onChange={task => editTakeover(index, {task})} />
+            <Textarea label="逐仓验收条件" rows={2} value={row.acceptance} disabled={busy} onChange={acceptance => editTakeover(index, {acceptance})} />
+          </Box>
+        })}
+        <Input label="确认接管请输入 接管" value={read(confirmAtom)} onChange={value => set(confirmAtom, value)} />
+        <Button size="xs" variant="outline" disabled={busy || read(confirmAtom) !== '接管' || read(takeoverDraft).length !== view.candidates.length || read(takeoverDraft).some(row => !row.commit || !row.task.trim() || !row.acceptance.trim())}
+          onPress={() => void run({id, action: 'takeover', confirmation: read(confirmAtom), rows: read(takeoverDraft)})}>接管已有需求</Button>
+      </> : <>
         <Row gap="xs" wrap>{text('智能拆分', 'suggest', !view.candidates.length)}{text('读取拆分结果', 'refresh', !card?.proposal)}</Row>
         <Input label="搜索交付仓库" value={read(queryAtom)} onChange={value => set(queryAtom, value)} />
         {[...new Set(view.candidates.map(c => c.projectId))].map((projectId, index) => {

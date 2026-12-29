@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { acceptedFingerprint, containsDeliveryRequest, dispatchKey, evidenceFingerprint, evidenceLifetime, missingDispatch, parseSuggestion, readReport, testEvidence, updateScope, validIntegration } from './delivery'
+import { acceptedFingerprint, containsDeliveryRequest, dispatchKey, evidenceFingerprint, evidenceLifetime, missingDispatch, parseSuggestion, readReport, shaPattern, testEvidence, updateScope, validIntegration } from './delivery'
 import type { DeliveryAction, DeliveryCandidate, DeliveryCard, DeliveryMessage, DeliveryProject, DeliveryView, MergePlan, MergeResult, MergeTarget, ProductionProof } from './delivery'
 import { deliveryGit } from './delivery-git'
 
@@ -109,7 +109,9 @@ export function deliveryBoard(adapter: Adapter) {
   async function routes(id: string, card: DeliveryCard) {
     if (!acceptedFingerprint(card, now()) || !await reconcileScope(id, card)) throw Error('完整范围、验收或工作区已变化，请刷新核对')
     return Promise.all(card.projects.map(async project => {
-      const access = await location(id, project, card.evidence[dispatchKey(project)].commit)
+      const commit = card.evidence[dispatchKey(project)]?.commit ?? card.takeover?.commits[project.key]
+      if (!commit) throw Error(project.name + '：缺少已核定需求提交，不能上线')
+      const access = await location(id, project, commit)
       if (!access) throw Error(project.name + '：请在能够核对 Git 工作区的主机操作')
       return { project, ...access }
     }))
@@ -202,7 +204,31 @@ export function deliveryBoard(adapter: Adapter) {
       return { ...await adapter.bot(machine, hostId, installationId), token: randomUUID(), startedAt: now(), state: 'pending' as const }
     }
     const routing = context.routingMachine ?? context.candidates[0]?.machine
-    if (input.action === 'scope') {
+    if (input.action === 'takeover') {
+      if (old?.version || old?.takeover) return {...view, card}
+      if (input.confirmation !== '接管') throw Error('请明确输入“接管”确认已有需求范围')
+      if (!context.complete || !context.candidates.length || !Array.isArray(input.rows) || input.rows.length !== context.candidates.length) {
+        throw Error('关联仓库、工作区或分支不完整，无法接管；请先修正范围')
+      }
+      const used = new Set<string>()
+      const projects = input.rows.map(row => {
+        const candidate = context.candidates.find(item => item.key === row.key)
+        if (!candidate || used.has(candidate.projectId) || !shaPattern.test(row.commit) || !row.task?.trim() || !row.acceptance?.trim()) {
+          throw Error('接管范围缺少仓库、完整提交号、分工或验收条件')
+        }
+        used.add(candidate.projectId)
+        return {...candidate, task: row.task.trim(), acceptance: row.acceptance.trim(), revision: 1, commit: row.commit} as const
+      })
+      const checks = await Promise.all(projects.map(async project => {
+        const access = await location(input.id, project, project.commit)
+        return !!access && await access.engine.verifiedHead(access.located, true).catch(() => false)
+      }))
+      if (checks.some(ok => !ok)) throw Error('接管证据不足：工作区、分支或提交已漂移，请核对逐仓证据')
+      const commits = Object.fromEntries(projects.map(project => [project.key, project.commit]))
+      card = {...empty(), version: 1, projects: projects.map(({commit: _commit, ...project}) => project),
+        takeover: {fingerprint: 'takeover:' + JSON.stringify(Object.entries(commits).sort()), at: now(), commits}}
+      previews.delete(input.id)
+    } else if (input.action === 'scope') {
       card = updateScope(old, input.expected, input.rows, context.candidates)
       liveScope()
       previews.delete(input.id)

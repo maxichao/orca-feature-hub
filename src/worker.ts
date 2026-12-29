@@ -3093,10 +3093,17 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
       try {
         const engine = deliveryGit()
         const result = await engine.inspect(ws.path, candidate.branch)
-        if (result.branch !== candidate.branch) return {key: candidate.key, commit: result.commit, summary: result.summary, state: 'drift', detail: `当前分支为 ${result.branch}`}
-        if (result.dirty) return {key: candidate.key, commit: result.commit, summary: result.summary, state: 'dirty', detail: '工作区有未提交改动'}
-        return {key: candidate.key, commit: result.commit, summary: result.summary, state: 'ready', detail: '已核实当前分支与干净工作区'}
-      } catch { return {key: candidate.key, state: 'unknown', detail: 'Git 只读扫描失败'} }
+        if (result.branch !== candidate.branch) return {key: candidate.key, commit: result.commit, summary: result.summary, state: 'drift', detail: `当前分支为 ${result.branch}`, release: 'unknown', master: 'unknown'}
+        if (result.dirty) return {key: candidate.key, commit: result.commit, summary: result.summary, state: 'dirty', detail: '工作区有未提交改动', release: 'unknown', master: 'unknown'}
+        const located = {path: ws.path, key: candidate.key, branch: candidate.branch, commit: result.commit}
+        const [release, master] = await Promise.all([
+          engine.containment(located, 'release'),
+          engine.containment(located, 'master')
+        ])
+        const state = release === 'unknown' || master === 'unknown' ? 'unknown' as const : 'ready' as const
+        const detail = state === 'ready' ? '已核实当前分支、干净工作区及远端 release/master' : '远端 release 或 master 无法核实'
+        return {key: candidate.key, commit: result.commit, summary: result.summary, state, detail, release, master}
+      } catch { return {key: candidate.key, state: 'unknown', detail: 'Git 只读扫描失败', release: 'unknown', master: 'unknown'} }
     },
     async locate(id, project) {
       const ctx = await deliveryContext(id)

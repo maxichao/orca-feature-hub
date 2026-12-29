@@ -108,9 +108,9 @@ export function deliveryBoard(adapter: Adapter) {
   }
 
   async function scan(id: string, context: CardContext): Promise<DeliveryTakeoverScan[]> {
-    if (!adapter.inspect) return context.candidates.map(candidate => ({key: candidate.key, state: 'unknown' as const, detail: '当前主机未提供只读 Git 扫描'}))
+    if (!adapter.inspect) return context.candidates.map(candidate => ({key: candidate.key, state: 'unknown' as const, detail: '当前主机未提供只读 Git 扫描', release: 'unknown' as const, master: 'unknown' as const}))
     return Promise.all(context.candidates.map(candidate => adapter.inspect!(id, candidate).catch(error => ({
-      key: candidate.key, state: 'unknown' as const, detail: error instanceof Error ? error.message : 'Git 扫描失败'
+      key: candidate.key, state: 'unknown' as const, detail: error instanceof Error ? error.message : 'Git 扫描失败', release: 'unknown' as const, master: 'unknown' as const
     }))))
   }
 
@@ -218,6 +218,9 @@ export function deliveryBoard(adapter: Adapter) {
       if (old?.version || old?.takeover) return {...view, card}
       if (input.confirmation !== '接管') throw Error('请明确输入“接管”确认已有需求范围')
       const scanned = view.takeover ?? await scan(input.id, context)
+      if (scanned.some(item => item.state !== 'ready' || !item.commit || !['merged', 'unmerged'].includes(item.release) || !['merged', 'unmerged'].includes(item.master))) {
+        throw Error('接管证据不足：请处理工作区异常或远端 release/master 未知状态后重试')
+      }
       const rows = input.rows ?? scanned.flatMap(item => item.state === 'ready' && item.commit && context.notes.trim()
         ? [{key: item.key, commit: item.commit, task: context.name, acceptance: context.notes.trim()}] : [])
       if (!context.complete || !context.candidates.length || rows.length !== context.candidates.length) {

@@ -111,18 +111,19 @@ export function renderDelivery(feature: Pick<FeatureGroup, 'id' | 'status'>, dis
       </Stack> : text('刷新逐仓进度', 'refresh', archived)}
     </Stack> : null}
     {selected === '拆分与派工' && view ? <Stack gap="xs">
-      {archived ? list(false) : !card?.projects.length ? view.takeover?.length === view.candidates.length && view.takeover.every(row => row.state === 'ready' && row.commit) ? <>
+      {archived ? list(false) : !card?.projects.length ? view.takeover?.length === view.candidates.length && view.takeover.every(row => row.state === 'ready' && row.commit && ['merged', 'unmerged'].includes(row.release) && ['merged', 'unmerged'].includes(row.master)) ? <>
         <Text size="xs" muted>已自动核实绑定工作区和需求分支；确认前会再次复核提交，目标分支 HEAD 不会被当作需求提交。</Text>
         {view.takeover.map(row => <Box key={row.key} border padding="xs" gap="xs">
           <Text weight="semibold">{view.candidates.find(candidate => candidate.key === row.key)?.name ?? row.key}</Text>
           <Text size="xs">{row.commit?.slice(0, 8)} · {row.summary}</Text>
+          <Text size="xs">{`release：${row.release === 'merged' ? '已合入' : row.release === 'unmerged' ? '未合入' : '未知'} · master：${row.master === 'merged' ? '已合入' : row.master === 'unmerged' ? '未合入' : '未知'}`}</Text>
           <Text size="xs" muted>{row.detail}</Text>
         </Box>)}
         <Input label="确认接管请输入 接管" value={read(confirmAtom)} onChange={value => set(confirmAtom, value)} />
         <Button size="xs" variant="outline" disabled={busy || read(confirmAtom) !== '接管'}
           onPress={() => void run({id, action: 'takeover', confirmation: read(confirmAtom)})}>接管并进入上线预演</Button>
       </> : <>
-        <Text size="xs" muted>旧卡接管只做只读核验。请逐仓填写已有需求提交的完整 SHA；worker 会核对当前工作区、分支和干净状态，核验失败会阻断。</Text>
+        <Text size="xs" muted>旧卡接管只做只读核验。打开卡片会自动扫描绑定工作区、需求分支和远端；如扫描不可用，才允许补充完整 SHA。远端 release/master 未知、工作区脏或提交漂移会阻断接管。</Text>
         <Input label="搜索交付仓库" value={read(queryAtom)} onChange={value => set(queryAtom, value)} />
         {view.candidates.map((candidate, index) => {
           const row = read(takeoverDraft)[index] ?? {key: candidate.key, task: '', acceptance: '', commit: ''}

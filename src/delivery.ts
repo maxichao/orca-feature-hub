@@ -62,7 +62,8 @@ export type DeliveryView = {
 }
 
 export type DeliveryTakeoverRow = DeliveryDraft & { commit: string }
-export type DeliveryTakeoverScan = { key: string; commit?: string; summary?: string; state: 'ready' | 'dirty' | 'drift' | 'unknown'; detail: string }
+export type RemoteContainment = 'merged' | 'unmerged' | 'unknown'
+export type DeliveryTakeoverScan = { key: string; commit?: string; summary?: string; state: 'ready' | 'dirty' | 'drift' | 'unknown'; detail: string; release: RemoteContainment; master: RemoteContainment }
 
 export type DeliveryAction = { id: string } & (
   | { action: 'view' | 'refresh' | 'suggest' | 'dispatch' | 'integrate' | 'openIntegration' | 'accept' | 'archive' | 'reopen' | 'scan' }

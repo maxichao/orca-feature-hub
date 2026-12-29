@@ -28,7 +28,7 @@ function fixture(initial = projects.slice(0, 2)) {
     load: async () => structuredClone(cards),
     save: async next => { cards = structuredClone(next) },
     context: async () => context,
-    inspect: async (_id, project) => ({key: project.key, commit: head.get(project.key)!, summary: 'Existing delivery commit', state: 'ready', detail: 'verified'}),
+    inspect: async (_id, project) => ({key: project.key, commit: head.get(project.key)!, summary: 'Existing delivery commit', state: 'ready', detail: 'verified', release: 'unmerged', master: 'unmerged'}),
     locate: async (_id, project) => ({path: project.key}),
     bot: async machine => ({bot: 'PM-' + machine}),
     send: async message => {

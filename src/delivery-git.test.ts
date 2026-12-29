@@ -81,3 +81,46 @@ test('real Git previews conflicts without branch writes, verifies exact commits,
     assert.equal((await engine.production(location))?.commit, commit)
   } finally { await rm(root, {recursive: true, force: true}) }
 })
+
+test('isolated two-repository legacy scan reports release/master containment and blocks unreadable remotes', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'feature hub delivery scan '))
+  const engine = deliveryGit()
+  const repos: {path: string; remote: string; commit: string; key: string}[] = []
+  try {
+    for (const key of ['payments', 'orders']) {
+      const remote = join(root, key + '.git')
+      const path = join(root, key)
+      git(root, 'init', '--bare', remote)
+      git(root, 'init', '-b', 'main', path)
+      git(path, 'config', '--local', 'user.name', 'Isolated Scan')
+      git(path, 'config', '--local', 'user.email', 'scan@example.invalid')
+      git(path, 'config', '--local', 'commit.gpgsign', 'false')
+      git(path, 'remote', 'add', 'origin', remote)
+      await writeFile(join(path, 'README.md'), key + ' base\n')
+      git(path, 'add', 'README.md')
+      git(path, 'commit', '-m', key + ' base')
+      const base = git(path, 'rev-parse', 'HEAD')
+      git(path, 'push', 'origin', `HEAD:refs/heads/release`, `HEAD:refs/heads/master`)
+      git(path, 'checkout', '-b', 'feature/legacy-scan')
+      await writeFile(join(path, 'README.md'), key + ' feature\n')
+      git(path, 'commit', '-am', key + ' approved delivery')
+      const commit = git(path, 'rev-parse', 'HEAD')
+      if (key === 'payments') git(path, 'push', 'origin', `HEAD:refs/heads/master`)
+      repos.push({path, remote, commit, key})
+      const inspected = await engine.inspect(path, 'feature/legacy-scan')
+      assert.equal(inspected.commit, commit)
+      assert.equal(inspected.branch, 'feature/legacy-scan')
+      assert.equal(inspected.dirty, false)
+      assert.equal(await engine.containment({path, key, branch: 'feature/legacy-scan', commit}, 'release'), 'unmerged')
+      assert.equal(await engine.containment({path, key, branch: 'feature/legacy-scan', commit}, 'master'), key === 'payments' ? 'merged' : 'unmerged')
+      assert.equal((await engine.production({path, key, branch: 'feature/legacy-scan', commit}))?.commit,
+        key === 'payments' ? commit : undefined)
+      assert.equal(git(path, 'symbolic-ref', '--short', 'HEAD'), 'feature/legacy-scan')
+      assert.equal(git(remote, 'rev-parse', 'refs/heads/release'), base)
+    }
+    const broken = repos[0]
+    git(broken.path, 'remote', 'set-url', 'origin', join(root, 'missing.git'))
+    assert.equal(await engine.containment({path: broken.path, key: broken.key, branch: 'feature/legacy-scan', commit: broken.commit}, 'master'), 'unknown')
+    await assert.rejects(engine.production({path: broken.path, key: broken.key, branch: 'feature/legacy-scan', commit: broken.commit}))
+  } finally { await rm(root, {recursive: true, force: true}) }
+})

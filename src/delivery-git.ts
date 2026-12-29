@@ -33,6 +33,14 @@ export function deliveryGit(run: Git = git, tempTree: () => Promise<TempTree> = 
     return {branch, commit, dirty: !!dirty, summary}
   }
 
+  async function containment(location: Location, target: MergeTarget) {
+    try {
+      const {url} = await route(location)
+      const targetCommit = await fetchTip(location, url, target)
+      return await contains(location.path, location.commit, targetCommit) ? 'merged' as const : 'unmerged' as const
+    } catch { return 'unknown' as const }
+  }
+
   async function verifiedHead(location: Location, clean: boolean) {
     if (!shaPattern.test(location.commit) || !location.branch || location.branch.startsWith('-')) return false
     const cwd = location.path
@@ -134,5 +142,5 @@ export function deliveryGit(run: Git = git, tempTree: () => Promise<TempTree> = 
       ? {key: location.key, commit: location.commit, targetCommit, checkedAt: Date.now()} : null
   }
 
-  return { verifiedHead, inspect, preview, merge, production }
+  return { verifiedHead, inspect, containment, preview, merge, production }
 }

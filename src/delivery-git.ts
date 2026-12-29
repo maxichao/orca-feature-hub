@@ -24,6 +24,15 @@ async function localTempTree(): Promise<TempTree> {
 }
 
 export function deliveryGit(run: Git = git, tempTree: () => Promise<TempTree> = localTempTree) {
+  async function inspect(path: string, expectedBranch: string) {
+    if (!path || !expectedBranch || expectedBranch.startsWith('-')) throw Error('工作区或分支无效')
+    const branch = await run(path, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+    const commit = await run(path, ['rev-parse', '--verify', 'HEAD'])
+    const dirty = await run(path, ['--no-optional-locks', 'status', '--porcelain=v1', '--untracked-files=all'])
+    const summary = await run(path, ['show', '-s', '--format=%s', commit])
+    return {branch, commit, dirty: !!dirty, summary}
+  }
+
   async function verifiedHead(location: Location, clean: boolean) {
     if (!shaPattern.test(location.commit) || !location.branch || location.branch.startsWith('-')) return false
     const cwd = location.path
@@ -125,5 +134,5 @@ export function deliveryGit(run: Git = git, tempTree: () => Promise<TempTree> = 
       ? {key: location.key, commit: location.commit, targetCommit, checkedAt: Date.now()} : null
   }
 
-  return { verifiedHead, preview, merge, production }
+  return { verifiedHead, inspect, preview, merge, production }
 }

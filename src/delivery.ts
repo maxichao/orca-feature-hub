@@ -54,6 +54,7 @@ export type DeliveryCandidate = Omit<DeliveryProject, 'task' | 'acceptance' | 'r
 export type DeliveryView = {
   card?: DeliveryCard
   candidates: DeliveryCandidate[]
+  takeover?: DeliveryTakeoverScan[]
   problem?: string
   suggestion?: DeliveryDraft[]
   plan?: { token: string; target: MergeTarget; rows: MergePlan[]; expires: number }
@@ -61,10 +62,11 @@ export type DeliveryView = {
 }
 
 export type DeliveryTakeoverRow = DeliveryDraft & { commit: string }
+export type DeliveryTakeoverScan = { key: string; commit?: string; summary?: string; state: 'ready' | 'dirty' | 'drift' | 'unknown'; detail: string }
 
 export type DeliveryAction = { id: string } & (
-  | { action: 'view' | 'refresh' | 'suggest' | 'dispatch' | 'integrate' | 'openIntegration' | 'accept' | 'archive' | 'reopen' }
-  | { action: 'takeover'; confirmation: string; rows: DeliveryTakeoverRow[] }
+  | { action: 'view' | 'refresh' | 'suggest' | 'dispatch' | 'integrate' | 'openIntegration' | 'accept' | 'archive' | 'reopen' | 'scan' }
+  | { action: 'takeover'; confirmation: string; rows?: DeliveryTakeoverRow[] }
   | { action: 'scope'; expected: number; rows: DeliveryDraft[] }
   | { action: 'recheck'; key: string }
   | { action: 'policy'; autoRelease: boolean; autoArchive: boolean }

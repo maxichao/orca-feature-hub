@@ -34,6 +34,10 @@ async function run(input: DeliveryAction, resetDraft = false) {
     const view = await plugin.request('delivery.action', input, {timeoutMs: 120000})
     if (read(openCard) !== input.id) return
     set(viewAtom, view)
+    if (input.action === 'view' && !view.card?.projects.length && view.candidates.length) {
+      const scanned = await plugin.request('delivery.action', {id: input.id, action: 'scan'}, {timeoutMs: 120000})
+      if (read(openCard) === input.id) set(viewAtom, scanned)
+    }
     if (resetDraft) {
       set(scopeDraft, drafts(view))
       set(takeoverDraft, view.card?.projects.map(project => ({key: project.key, task: project.task, acceptance: project.acceptance, commit: view.card?.takeover?.commits[project.key] ?? ''})) ??
@@ -107,7 +111,17 @@ export function renderDelivery(feature: Pick<FeatureGroup, 'id' | 'status'>, dis
       </Stack> : text('刷新逐仓进度', 'refresh', archived)}
     </Stack> : null}
     {selected === '拆分与派工' && view ? <Stack gap="xs">
-      {archived ? list(false) : !card?.projects.length ? <>
+      {archived ? list(false) : !card?.projects.length ? view.takeover?.length === view.candidates.length && view.takeover.every(row => row.state === 'ready' && row.commit) ? <>
+        <Text size="xs" muted>已自动核实绑定工作区和需求分支；确认前会再次复核提交，目标分支 HEAD 不会被当作需求提交。</Text>
+        {view.takeover.map(row => <Box key={row.key} border padding="xs" gap="xs">
+          <Text weight="semibold">{view.candidates.find(candidate => candidate.key === row.key)?.name ?? row.key}</Text>
+          <Text size="xs">{row.commit?.slice(0, 8)} · {row.summary}</Text>
+          <Text size="xs" muted>{row.detail}</Text>
+        </Box>)}
+        <Input label="确认接管请输入 接管" value={read(confirmAtom)} onChange={value => set(confirmAtom, value)} />
+        <Button size="xs" variant="outline" disabled={busy || read(confirmAtom) !== '接管'}
+          onPress={() => void run({id, action: 'takeover', confirmation: read(confirmAtom)})}>接管并进入上线预演</Button>
+      </> : <>
         <Text size="xs" muted>旧卡接管只做只读核验。请逐仓填写已有需求提交的完整 SHA；worker 会核对当前工作区、分支和干净状态，核验失败会阻断。</Text>
         <Input label="搜索交付仓库" value={read(queryAtom)} onChange={value => set(queryAtom, value)} />
         {view.candidates.map((candidate, index) => {

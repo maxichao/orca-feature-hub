@@ -1,6 +1,7 @@
 // Unit and integration tests for worker handlers, local branch scanning, safe checkout,
 // unified auto-grouping, store backward compatibility, focus mode, and batch creation.
 import { execFileSync } from 'node:child_process'
+import { doesNotMatch } from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -208,7 +209,7 @@ test('persisted workspace pin checks live HEAD and never launches into a differe
     'workspace.readContext':()=>null,
     'agents.list':()=>({agents:[]}),
     'statusBar.update':()=>({ok:true}),
-    'workspace.open':({workspaceId})=>{calls.push(workspaceId);return {opened:true}}
+    'workspace.open':({workspaceId}: {workspaceId: string})=>{calls.push(workspaceId);return {opened:true}}
   }})
   let worker = await mountWorker(main,{host})
   try {
@@ -1360,7 +1361,7 @@ describe('worker integration', () => {
       const key = { featureId: first.featureId }
       const verify = () => worker.request('feature.verifyHandoff', key)
       const before = JSON.stringify(host.data().storage)
-      assert.doesNotMatch(before, /private|Only this text/)
+      doesNotMatch(before, /private|Only this text/)
       await assert.rejects(worker.request('feature.launchCrossAgent', first))
       await assert.rejects(worker.request('feature.clearCrossAgent', key))
       await assert.rejects(worker.request('feature.focusCrossAgent', key))
@@ -1409,7 +1410,7 @@ describe('worker integration', () => {
         const command = await create()
         const launched = await worker.request('feature.launchCrossAgent', command)
         assert.equal(launched.crossAgent.handoff?.state, state)
-        assert.doesNotMatch(JSON.stringify(launched.crossAgent), /private|Only this text/)
+        doesNotMatch(JSON.stringify(launched.crossAgent), /private|Only this text/)
         if (state === 'rejected') await worker.request('feature.clearCrossAgent', { featureId: command.featureId })
       }
     } finally {
@@ -1426,7 +1427,7 @@ describe('worker integration', () => {
     const binding = { surface: 'bot', botName: 'PM-win', botId: 'pm', hostId: 'win', hostWorkspaceName: 'pilot',
       pendingChat: { subject: '需求分析', existingIds: [] }, launchedAt: 1, chatId: null }
     const now = Date.now()
-    const mirror = { hostId: 'win', installationId: 'install', updatedAt: now, inventoryAt: now, cardsAt: now,
+    const mirror: import('./windows-model').WindowsMirror = { hostId: 'win', installationId: 'install', updatedAt: now, inventoryAt: now, cardsAt: now,
       projects: [], workspaces: [], cards: [{ id: 'card', name: '需求分析', notes: 'private notes', status: 'testing', workspaceIds: [], branchRefs: [] }] }
     const cipher = async (mode: 'open' | 'seal', raw: string) => mode === 'open' ?
       Buffer.from(raw,'base64').toString() : Buffer.from(raw).toString('base64')
@@ -1593,13 +1594,13 @@ describe('worker integration', () => {
         assert.deepEqual(command.slice(0,4), ['agent','send','orca_session_id:' + home,'--text'])
         assert.deepEqual(command.slice(5), ['--environment','local','--json'])
         assert.ok(command[4].includes('--on win --to bot:pm') && command[4].includes('分析异常原因'))
-        assert.doesNotMatch(command[4], /private|--from|--retry-request|--now/)
+        doesNotMatch(command[4], /private|--from|--retry-request|--now/)
         const stored = host.data().storage
         assert.equal(stored.windowsChatBindingsV1, encrypted)
-        assert.doesNotMatch(JSON.stringify(stored), /分析异常原因|private|FH_ACK/)
+        doesNotMatch(JSON.stringify(stored), /分析异常原因|private|FH_ACK/)
         const records = JSON.parse(await cipher('open', String(stored.windowsRelayV1)))
         assert.equal(records[id].ticket, ticket)
-        assert.doesNotMatch(JSON.stringify(records), /分析异常原因|private/)
+        doesNotMatch(JSON.stringify(records), /分析异常原因|private/)
         await worker.deactivate()
         worker = await mountWorker(module, { host })
         await assert.rejects(worker.request('feature.confirmRelay', input))

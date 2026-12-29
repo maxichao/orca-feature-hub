@@ -25,7 +25,7 @@ test('paired mirror isolates identities, coalesces reads and restores failed sou
     if (phase === 1) throw Error()
     return [{id:'same',name:'Duplicate',status:'testing',notes:'note'+phase,workspaceIds:['identity:stable'],branchRefs:[{projectId:'same',branch:'topic'}]}]
   }
-  const collect = (cmd:typeof command, prev?:Awaited<ReturnType<typeof collectWindows>>) => collectWindows(cmd,{environmentId:'win',installationId:'install',sshAlias:'example-host'},prev,read)
+  const collect = (cmd: Parameters<typeof collectWindows>[0], prev?:Awaited<ReturnType<typeof collectWindows>>) => collectWindows(cmd,{environmentId:'win',installationId:'install',sshAlias:'example-host'},prev,read)
   const sync = windowsSync(api,command,collect,async (_,s) => s)
   await Promise.all([sync.refresh(),sync.refresh()])
   assert.equal(runs,1)

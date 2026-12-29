@@ -269,7 +269,7 @@ describe('panel UI', () => {
       cards: [
         { ...base, id: 'review', name: '同步测试', status: 'testing' },
         // Older snapshots can omit the status required by the current wire type.
-        legacy as typeof windows.cards[number],
+        legacy as unknown as typeof windows.cards[number],
         { ...base, id: 'old', name: '同步历史', status: 'archived' }
       ]
     }
@@ -349,6 +349,31 @@ describe('panel UI', () => {
     assert.ok(reopened.find({text:'▸ Windows 同步需求（1）'}))
     assert.ok(reopened.find({text:'▸ 关联工作区和分支（2）'}))
     await reopened.unmount()
+  })
+
+  test('the existing feature card opens the delivery sections without sending or enabling Git writes', async () => {
+    const snapshot = buildMockSnapshot({localPlatform: 'win32'})
+    const host = mockHost({requests: {
+      'hub.snapshot': () => snapshot,
+      'delivery.action': input => {
+        assert.equal(input.action, 'view')
+        return {candidates: [], card: {version: 1, projects: [], autoRelease: false, autoArchive: true, dispatch: {}, evidence: {}}}
+      }
+    }})
+    const view = await mount(panel, {host})
+    await view.press({text: '交付看板'})
+    await view.press({text: '拆分与派工'})
+    assert.ok(view.find({label: '搜索交付仓库'}))
+    await view.press({text: '联调与验收'})
+    assert.ok(view.find({text: '自动收集自测和联调证据'}))
+    await view.press({text: '上线与归档'})
+    assert.equal(view.find({label: '本需求验收后自动合入 release'})?.props.checked, false)
+    assert.equal(view.find({text: '预演 master'})?.disabled, true)
+    assert.deepEqual(host.calls.filter(call => call.method === 'plugin.request').map(call => call.params), [
+      {name: 'hub.snapshot', input: {refreshGit: true, syncWindows: true}},
+      {name: 'delivery.action', input: {id: 'feat-1', action: 'view'}, timeoutMs: 120000}
+    ])
+    await view.unmount()
   })
 
   test('renders features, git/agent badges, search, tabs, and opens MR link via shell.openExternal', async () => {

@@ -106,7 +106,7 @@ const communityResults = {
   'statusBar.update': { ok: true }
 }
 const communityStorage = {
-  [STORAGE_KEY]: { version: 1, focus: null, features: showcaseSnapshot.features }
+  [STORAGE_KEY]: JSON.parse(JSON.stringify({ version: 1, focus: null, features: showcaseSnapshot.features }))
 }
 
 export default defineCheck({
@@ -116,7 +116,7 @@ export default defineCheck({
   },
   communityAutoGroup: {
     persisted: { plugin: { 'hub.activeView': { kind: 'auto-group' } } },
-    storage: { [STORAGE_KEY]: { version: 1, focus: null, features: showcaseGroupingSnapshot.features } },
+    storage: { [STORAGE_KEY]: JSON.parse(JSON.stringify({ version: 1, focus: null, features: showcaseGroupingSnapshot.features })) },
     results: communityResults
   },
   empty: {

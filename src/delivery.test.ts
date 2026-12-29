@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { deliveryBoard } from './delivery-board'
+import { acceptedFingerprint, dispatchKey, evidenceLifetime, readReport, type DeliveryCandidate, type DeliveryCard, type DeliveryMessage, type MergeTarget } from './delivery'
+import { deliveryScope } from './delivery-scope'
+import type { DashboardSnapshot, FeatureGroup } from './protocol'
+
+const projects = ['a','b','c'].map(key => ({key, name: `Repo ${key}`, projectId: key, workspaceId: 'ws-' + key,
+  branch: 'feature/example', machine: 'windows'} satisfies DeliveryCandidate))
+const draft = (items: DeliveryCandidate[]) => items.map(({key}) => ({key, task: 'Implement ' + key, acceptance: 'Pass tests for ' + key}))
+const commit = 'a'.repeat(40)
+const targetCommit = '1'.repeat(40)
+const id = 'feat-example'
+
+function fixture(initial = projects.slice(0, 2)) {
+  let now = 1700000000000
+  let cards: Record<string, DeliveryCard> = {}
+  const context = {name: 'Delivery', notes: 'Independent repositories', archived: false, complete: true, candidates: initial}
+  const sends: DeliveryMessage[] = []
+  const replies = new Map<string, unknown>()
+  const pushes: {key: string; target: MergeTarget}[] = []
+  const reject = new Set<string>()
+  const head = new Map(projects.map(p => [p.key, commit]))
+  const production = new Set<string>()
+  let lost = false
+  const board = deliveryBoard({
+    now: () => now,
+    load: async () => structuredClone(cards),
+    save: async next => { cards = structuredClone(next) },
+    context: async () => context,
+    locate: async (_id, project) => ({path: project.key}),
+    bot: async machine => ({bot: 'PM-' + machine}),
+    send: async message => {
+      sends.push({...message})
+      if (lost) throw Error('timeout')
+      return {state: 'sent'}
+    },
+    report: async message => replies.has(message.token) ? {chat: message.token, raw: replies.get(message.token)} : null,
+    open: async () => {},
+    archive: async () => { context.archived = true },
+    git: {
+      verifiedHead: async located => head.get(located.key) === located.commit,
+      preview: async located => ({...located, targetCommit, remote: 'origin', url: 'isolated'}),
+      merge: async (located, target, _plan, current) => {
+        assert.ok(await current())
+        if (reject.has(located.key)) return {key: located.key, state: 'blocked', detail: 'Conflict'}
+        pushes.push({key: located.key, target})
+        return {key: located.key, state: 'merged', detail: 'pushed'}
+      },
+      production: async located => production.has(located.key) ? {...located, targetCommit, checkedAt: now} : null
+    }
+  })
+  function finish(message: DeliveryMessage, data: object) {
+    replies.set(message.token, {orcaSessionId: message.token, kind: 'chat', state: 'done', entries: [
+      {kind: 'message', role: 'user', text: 'FH-DELIVERY ' + message.token},
+      {kind: 'message', role: 'assistant', text: '```fh-delivery\n' + JSON.stringify({...data, token: message.token, finishedAt: now}) + '\n```'}
+    ]})
+  }
+  async function accept() {
+    const saved = cards[id]
+    for (const project of saved.projects) finish(saved.dispatch[dispatchKey(project)], {kind: 'self-test', key: project.key,
+      branch: project.branch, result: 'passed', commit, total: 2, passed: 2, summary: 'Ran isolated tests'})
+    await board.handle({id, action: 'integrate'})
+    finish(sends.at(-1)!, {kind: 'integration', result: 'passed', version: saved.version,
+      projects: saved.projects.map(({key}) => ({key, commit, result: 'passed', summary: 'Verified integration'}))})
+    const view = await board.handle({id, action: 'accept'})
+    assert.ok(view.card && acceptedFingerprint(view.card, now))
+    return view.card
+  }
+  return {board, context, sends, pushes, reject, head, production, finish, accept, cards: () => cards,
+    setLost: () => { lost = true }, age: () => { now += evidenceLifetime + 1 }}
+}
+
+test('delivery scope versions preserve unaffected dispatches, supplement once and keep ambiguous sends pending', async () => {
+  const f = fixture()
+  assert.equal((await f.board.handle({id, action: 'view'})).card, undefined)
+  await f.board.handle({id, action: 'scope', expected: 0, rows: draft(f.context.candidates)})
+  await f.board.handle({id, action: 'dispatch'})
+  assert.equal(f.sends.length, 2)
+  f.context.candidates = projects
+  await assert.rejects(f.board.handle({id, action: 'dispatch'}), /范围/)
+  await f.board.handle({id, action: 'scope', expected: 1, rows: draft(projects)})
+  f.setLost()
+  await f.board.handle({id, action: 'dispatch'})
+  await f.board.handle({id, action: 'dispatch'})
+  assert.equal(f.sends.length, 3)
+  assert.equal(f.cards()[id].dispatch[dispatchKey(f.cards()[id].projects[2])].state, 'pending')
+  await assert.rejects(f.board.handle({id, action: 'scope', expected: 1, rows: draft(projects)}), /变化/)
+})
+
+test('proposal can be collected before first scope; stale or moved commits invalidate acceptance', async () => {
+  const f = fixture()
+  await f.board.handle({id, action: 'suggest'})
+  f.finish(f.sends[0], {kind: 'scope', projects: draft(f.context.candidates)})
+  assert.equal((await f.board.handle({id, action: 'refresh'})).suggestion?.length, 2)
+  await f.board.handle({id, action: 'scope', expected: 0, rows: draft(f.context.candidates)})
+  await f.board.handle({id, action: 'dispatch'})
+  await f.accept()
+  f.head.set('a', 'b'.repeat(40))
+  await assert.rejects(f.board.handle({id, action: 'preview', target: 'master'}), /验收/)
+  f.head.set('a', commit)
+  await f.accept()
+  f.age()
+  assert.equal((await f.board.handle({id, action: 'refresh'})).card?.accepted, undefined)
+})
+
+test('background defaults to no Git writes; release partial failure retries explicitly; master and archive require proof', async () => {
+  const f = fixture()
+  await f.board.handle({id, action: 'scope', expected: 0, rows: draft(f.context.candidates)})
+  await f.board.handle({id, action: 'dispatch'})
+  await f.accept()
+  await f.board.tick()
+  assert.equal(f.pushes.length, 0)
+  await f.board.handle({id, action: 'policy', autoRelease: true, autoArchive: true})
+  f.reject.add('b')
+  await f.board.tick()
+  assert.deepEqual(f.pushes, [{key: 'a', target: 'release'}])
+  assert.equal(f.cards()[id].results?.rows[1].state, 'blocked')
+  await f.board.tick()
+  assert.equal(f.pushes.length, 1)
+  f.reject.clear()
+  let plan = (await f.board.handle({id, action: 'preview', target: 'release'})).plan!
+  await f.board.handle({id, action: 'merge', token: plan.token, confirmation: 'release'})
+  plan = (await f.board.handle({id, action: 'preview', target: 'master'})).plan!
+  await assert.rejects(f.board.handle({id, action: 'merge', token: plan.token, confirmation: 'release'}), /确认/)
+  assert.equal(f.pushes.filter(p => p.target === 'master').length, 0)
+  await f.board.handle({id, action: 'merge', token: plan.token, confirmation: 'master'})
+  assert.equal(f.pushes.filter(p => p.target === 'master').length, 2)
+  f.production.add('a')
+  await f.board.tick()
+  assert.equal(f.context.archived, false)
+  f.production.add('b')
+  await f.board.tick()
+  assert.equal(f.context.archived, true)
+  assert.equal(f.cards()[id].snapshot?.proof.length, 2)
+})
+
+test('rejects reports copied across sessions or with an unrelated latest turn', () => {
+  const base = {orcaSessionId: 'chat-1', kind: 'chat', state: 'done', entries: [
+    {kind: 'message', role: 'user', text: 'FH-DELIVERY unique'},
+    {kind: 'message', role: 'assistant', text: '```fh-delivery\n{"token":"unique","finishedAt":1700000000000}\n```'}
+  ]}
+  assert.ok(readReport(base, 'chat-1', 'unique'))
+  assert.equal(readReport(base, 'chat-2', 'unique'), null)
+  assert.equal(readReport({...base, entries: [...base.entries, {kind: 'message', role: 'user', text: 'next'}]}, 'chat-1', 'unique'), null)
+  assert.equal(readReport({...base, state: 'working'}, 'chat-1', 'unique'), null)
+})
+
+test('native Windows and Mac scopes enforce the recorded platform and workspace pin', () => {
+  const branch = 'feature/example'
+  const f = {workspaceIds: ['w'], workspacePins: [{workspaceId: 'w', projectId: 'p', path: 'path', branch}], branchRefs: []} as unknown as FeatureGroup
+  const snapshot = {localPlatform: 'win32', projects: [{id: 'p', kind: 'git', name: 'project'}],
+    workspaces: {w: {id: 'w', kind: 'worktree', path: 'path', projectId: 'p', branch}}} as unknown as DashboardSnapshot
+  assert.equal(deliveryScope(f, snapshot).candidates[0].machine, 'windows')
+  assert.equal(deliveryScope(f, {...snapshot, localPlatform: 'darwin'}).candidates[0].machine, 'mac')
+  assert.equal(deliveryScope({...f, developmentLocation: 'mac'}, snapshot).complete, false)
+  assert.equal(deliveryScope(f, {...snapshot, workspaces: {w: {...snapshot.workspaces.w, branch: 'feature/other'}}}).complete, false)
+})

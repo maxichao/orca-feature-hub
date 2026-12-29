@@ -1,6 +1,7 @@
 import { requirementDelivery, featureProjects, projectDelivery, local, projectScope, remotePlan } from './mac-policy'
 import { mirrorFeatures, remoteBody, selectedLines, type RemoteSelection } from './windows-model'
 import { pickerProjects, selectedPins, workspacePinProblem, type WorkspacePin } from './workspace-picker'
+import { renderDelivery } from './delivery-panel'
 // Components sidebar panel for 跨项目需求管家 (local.feature-hub).
 import {
   atom,
@@ -2257,6 +2258,8 @@ function renderFeatureCard(
         {unCheckedOutCount > 0 ? <Badge tone="neutral">{unCheckedOutCount} 未检出</Badge> : null}
         {isFocused ? <Badge tone="accent">专注中</Badge> : null}
       </Row>
+
+      {renderDelivery(feature, busy)}
 
       {feature.notes ? (
         <Text size="xs" muted>

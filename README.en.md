@@ -4,7 +4,7 @@
 
 ![Teal repository branches converge into one feature](assets/cover.png)
 
-Feature Hub is an Orca sidebar plugin for work spanning several Git repositories. Version `0.2.14` groups worktrees and local branches by feature, shows Git and agent status, creates worktrees in background batches with deduplication, and hands cross-repository context to a local Orca Bot (such as `PM`) in a dedicated chat while keeping per-repo Chat/CLI launches. Focus mode temporarily hides unrelated Git projects and restores their previous visibility when you exit.
+Feature Hub is an Orca sidebar plugin for work spanning several Git repositories. Version `0.2.15` groups worktrees and local branches by feature, shows Git and agent status, creates worktrees in background batches with deduplication, and hands cross-repository context to a local Orca Bot (such as `PM`) in a dedicated chat while keeping per-repo Chat/CLI launches. Focus mode temporarily hides unrelated Git projects and restores their previous visibility when you exit.
 
 Use **新建需求** in the feature list header to open the form. Choose Mac or Windows for the feature. Its projects appear in vertical, initially collapsed groups. Cancel discards the draft, while a failed save keeps the fields available for retry. Handoffs for features with a development location check the selected workspaces, project mappings and target PM (PM-mac or PM-win) before sending.
 
@@ -18,7 +18,9 @@ Feature Hub saves an encrypted reservation before asking the local Hermes home c
 
 Windows sync is off by default. To enable it on a Mac, create `~/.config/orca-feature-hub/windows-sync.json` with `{"environmentId":"<paired environment ID>","installationId":"<installation ID>","sshAlias":"<trusted SSH alias>"}`, set its mode to `600`, and restart the plugin. Both IDs are available from `orca environment list --json`. Every two minutes the plugin reads the selected Windows inventory and its `local.feature-hub` cards using strict SSH host-key verification. The encrypted cache uses macOS Keychain and the Swift toolchain. Remove the configuration and restart to stop syncing.
 
-For example, a fictional **Unified checkout** feature touches `checkout-web`, `order-service` and `payment-api`. Their `feature/unified-checkout` branches appear together, so you can follow progress and ask one selected agent to analyze their shared context. Merging code remains your responsibility.
+Open **交付看板** (Delivery) on an existing feature card to confirm a versioned project scope. A PM can propose the split. Supplementary dispatch only sends missing or definitively rejected assignments, and an ambiguous receipt is never retried automatically. The board collects self-test results from the dedicated assignment chats and ties them to the exact clean worktree commits. The separate integration chat must report passing results against the same commits before you can accept delivery. Evidence older than seven days does not count.
+
+Previewing a merge checks branches and commits without pushing. Background pushes to `release` are off unless explicitly enabled for that scope. Changes to the scope reset the release setting. `master` requires a fresh preview and typed confirmation; the background worker only reads its remote state. Automatic archiving is on for activated delivery scopes and requires all remote `master` branches to contain their accepted commits. Existing cards and handoffs are not migrated into active delivery. The feature needs a Git version with `merge-tree --write-tree`. Paired Windows worktrees on a Mac require the configured pinned SSH alias and matching Orca worktree identities. See [Windows backup and recovery](docs/windows-delivery-recovery.md).
 
 ## Install and authorize
 
@@ -27,7 +29,7 @@ Requires **Orca >= 1.4.300**, local Git and readable repository paths. Windows a
 ```sh
 orca plugin install maxichao/orca-feature-hub
 # Optional: pin a published version
-orca plugin install maxichao/orca-feature-hub@v0.2.14
+orca plugin install maxichao/orca-feature-hub@v0.2.15
 ```
 
 Code plugins require consent. The initial command returns `approval_required` (exit 3), the source, requested access and a content fingerprint; it does not install the plugin without approval. Read the access and data-flow sections below. If you agree, use the fingerprint returned for that exact command:
@@ -121,6 +123,7 @@ orca plugin check . --json
 
 There is no build step: Orca loads TypeScript/TSX directly. Test and check execute trusted code locally, outside a sandbox. Check validates the manifest and renders scenarios; it is not a complete TypeScript type check.
 
+- **0.2.15** adds versioned dispatch, evidence-backed integration, controlled merges, and production snapshots to existing feature cards.
 - **0.2.14** adds a searchable local workspace picker with saved branch choices and checks them before dispatch. Selecting a branch does not change the worktree; use a workspace where the requested branch is already checked out.
 - **0.2.12** labels local projects by the Orca host platform, with a generic local label on other platforms. Explicit development locations and handoff rules stay the same.
 - **0.2.11** adds a manually confirmed, single-use Hermes relay for legacy Windows handoffs, with duplicate prevention and receipt checks on both hosts.

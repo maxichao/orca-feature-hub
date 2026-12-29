@@ -2,6 +2,11 @@ import { requirementDelivery, featureProjects, projectDelivery, localFeature, lo
 import { collectWindows, loadWindowsSource, windowsSync } from './windows-sync'
 import { mirrorFeatures } from './windows-model'
 import { mirrorCipher } from './windows-cache'
+import { deliveryBoard, scopeMatches as deliveryScopeMatches } from './delivery-board'
+import { deliveryScope } from './delivery-scope'
+import { windowsDeliveryGit } from './delivery-windows'
+import type { DeliveryCard } from './delivery'
+import { unlink as removeDeliveryPrompt } from 'node:fs/promises'
 // Worker process for 跨项目需求管家 (local.feature-hub).
 // Coordinates persistent feature state, local Git branch scanning, safe branch checkout,
 // live Git & agent status, batch worktree creation, sidebar focus mode, status bar updates,
@@ -3063,6 +3068,121 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
   )
 
   // Sync status bar once on worker startup: hide when unfocused, or restore badge if focus was persisted.
+  const deliveryStorage = 'featureHubDeliveryV1'
+  async function deliveryContext(id: string) {
+    const snapshot = await buildSnapshot({cachedOnly: true})
+    const feature = snapshot.features.find(f => f.id === id)
+    if (!feature) return null
+    return {feature, snapshot, name: feature.name, notes: feature.notes, routingMachine: feature.developmentLocation,
+      archived: feature.status === 'archived', ...deliveryScope(feature, snapshot)}
+  }
+  const delivery = deliveryBoard({
+    load: async () => {
+      const raw = await orca.storage.get(deliveryStorage)
+      return isRecord(raw) ? raw as Record<string, DeliveryCard> : {}
+    },
+    save: cards => orca.storage.set(deliveryStorage, cards),
+    context: deliveryContext,
+    async locate(id, project) {
+      const ctx = await deliveryContext(id)
+      if (!ctx?.complete || !ctx.candidates.some(candidate => candidate.key === project.key)) return null
+      if (project.hostId) {
+        if (process.platform !== 'darwin' || !windowsSource || project.hostId !== windowsSource.environmentId ||
+            project.installationId !== windowsSource.installationId) return null
+        const [environment, listing] = await Promise.all([
+          botCommand(['environment', 'list', '--environment', 'local'], 8000),
+          botCommand(['worktree', 'ps', '--limit', '10000', '--environment', project.hostId], 12000)
+        ])
+        const pair = Array.isArray(environment.environments) && environment.environments.filter(isRecord).filter(e =>
+          e.id === project.hostId && e.installationId === project.installationId && e.hostPlatform === 'win32')
+        const matches = Array.isArray(listing.worktrees) && listing.worktrees.filter(isRecord).filter(row =>
+          row.repoId === project.projectId && isRecord(row.identity) && 'identity:' + row.identity.key === project.workspaceId)
+        const row = matches && matches.length === 1 ? matches[0] : null
+        if (!pair || pair.length !== 1 || !Array.isArray(pair[0].endpoints) || !row || listing.truncated ||
+            listing.installationId !== project.installationId || row.workspaceKind !== 'git' ||
+            normalizeBranchName(typeof row.branch === 'string' ? row.branch : null) !== project.branch || !isLocalHost(typeof row.hostId === 'string' ? row.hostId : null) ||
+            typeof row.path !== 'string' || !/^[A-Za-z]:[\\/]/.test(row.path) || Number(row.unverifiableTerminalCount) > 0 ||
+            !Array.isArray(row.agents) || row.agents.some(agent => !isRecord(agent) || !['done', 'idle', 'inactive', 'stopped'].includes(String(agent.state)))) return null
+        return {path: row.path, engine: await windowsDeliveryGit(windowsSource,
+          pair[0].endpoints.filter(isRecord).flatMap(e => typeof e.endpoint === 'string' ? [e.endpoint] : []))}
+      }
+      const ws = ctx.snapshot.workspaces[project.workspaceId]
+      if (!ws || ws.agent.state === 'working' || ws.agent.state === 'permission') return null
+      return {path: ws.path}
+    },
+    async bot(machine, hostId, installationId) {
+      const name = machine === 'mac' ? 'PM-mac' : 'PM-win'
+      const expectedPlatform = machine === 'mac' ? 'darwin' : 'win32'
+      if (!hostId && process.platform !== expectedPlatform) throw Error('交付主机尚未核实，请在目标主机打开需求')
+      if (hostId && !await callerHash(callerEnv)) throw Error('跨机派工未发出：当前缺少 Orca 会话或在线终端身份')
+      const matches = (await listBots(!hostId)).filter(bot => bot.name === name && !bot.paused &&
+        (bot.hostId ?? '') === (hostId ?? '') && (!hostId || (!!installationId && bot.hostInstallationId === installationId)))
+      if (matches.length !== 1) throw Error('无法唯一核实目标 ' + name)
+      return {bot: matches[0].id, ...(hostId ? {hostId, installationId} : {})}
+    },
+    async send(message, body) {
+      const path = await writeCrossRepoContextFile('delivery-' + message.token, body)
+      if (!path) return {state: 'rejected'}
+      try {
+        const args = ['orchestration', 'send', '--to', 'bot:' + message.bot,
+          '--chat', 'new', '--type', 'handoff', '--subject', 'FH-DELIVERY ' + message.token, '--body-file', path]
+        if (message.hostId) args.push('--on', message.hostId)
+        else args.push('--environment', 'local', '--from', 'FH')
+        try {
+          const raw = tryParseJsonObject(await activeOrcaCliExec([...args, '--full', '--json'], 130000))
+          const result = raw && isRecord(raw.result) ? raw.result : null
+          return {state: raw?.ok === true && result && !message.hostId ? 'sent' : 'pending',
+            ...(typeof raw?.orchestrationRequestId === 'string' ? {requestId: raw.orchestrationRequestId} : {})}
+        } catch (error) {
+          const failure = error as OrcaCliError
+          const raw = [failure.stdout, failure.stderr].map(value => value && tryParseJsonObject(value)).find(value => value && value.ok === false)
+          const detail = raw && isRecord(raw.error) && isRecord(raw.error.data) ? raw.error.data : null
+          const recovery = isRecord(detail?.recovery) ? detail.recovery : null
+          return {state: recovery?.disposition === 'not_sent' || detail?.requestSent === false ? 'rejected' : 'pending',
+            ...(typeof detail?.orchestrationRequestId === 'string' ? {requestId: detail.orchestrationRequestId} :
+              typeof recovery?.orchestrationRequestId === 'string' ? {requestId: recovery.orchestrationRequestId} : {})}
+        }
+      } finally { await removeDeliveryPrompt(path).catch(() => undefined) }
+    },
+    async report(message) {
+      const environment = message.hostId || 'local'
+      if (message.hostId && !(await listBots()).some(bot => bot.id === message.bot && bot.hostId === message.hostId &&
+        bot.hostInstallationId === message.installationId)) return null
+      const result = await botCommand(['bot', 'chats', '--bot', message.bot, '--all', '--environment', environment], 8000)
+      if (!Array.isArray(result.chats)) return null
+      const title = 'FH-DELIVERY ' + message.token
+      const matches = result.chats.filter(isRecord).filter(c => !c.home && typeof c.title === 'string' &&
+        c.title.replace(/^FH:\s*/i, '').trim() === title && Number(c.lastActivityAt) >= message.startedAt)
+      if (matches.length !== 1 || typeof matches[0].id !== 'string') return null
+      const chat = matches[0].id.replace(/^(?:chat:)?(?:orca_session_id:)?/, '')
+      if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(chat)) return null
+      const raw = await botCommand(['agent', 'read', 'orca_session_id:' + chat, '--limit', '100', '--environment', environment], 8000)
+      return raw.orcaSessionId === chat ? {chat, raw} : null
+    },
+    async open(message) {
+      if (!message.chatId) throw Error('尚未核实联调会话')
+      await botCommand(['bot', 'chats', 'open', message.chatId, '--bot', message.bot, '--environment', message.hostId || 'local', '--focus'], 8000)
+    },
+    async archive(id, projects) {
+      await writeState(async current => {
+        const feature = current.features.find(f => f.id === id)
+        const context = await deliveryContext(id)
+        if (!feature || !context || feature.status === 'archived' || !deliveryScopeMatches(context, projects)) {
+          throw Error('归档前需求或交付范围已变化')
+        }
+        let {state} = updateFeature(current, {id, status: 'archived'})
+        if (state.focus?.featureId === id) state = (await exitFocusOnState(state)).state
+        await saveState(orca.storage, state)
+      })
+      await publishSnapshot().catch(() => orca.log('上线已归档，面板刷新失败'))
+    }
+  })
+  const deliveryTimer = setInterval(() => { void delivery.tick().catch(() => orca.log('交付后台核对失败')) }, 5 * 60 * 1000)
+  if (typeof deliveryTimer === 'object') deliveryTimer.unref?.()
+  disposables.push(orca.panels.handle('delivery.action', input => delivery.handle(input)), {
+    dispose: () => { clearInterval(deliveryTimer); delivery.dispose() }
+  })
+
   void loadState(orca.storage)
     .then(async (state) => {
       if (!state.focus) {

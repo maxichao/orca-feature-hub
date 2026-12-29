@@ -311,6 +311,10 @@ export type ClearCrossAgentResult = {
 
 declare module 'orca' {
   interface PluginRequests {
+    'delivery.action': {
+      input: import('./delivery').DeliveryAction
+      output: import('./delivery').DeliveryView
+    }
     'project.macRule': {
       input: {host: string | null; project: string; enabled: boolean; machine?: 'mac' | 'windows'; remoteProject?: string; remoteHost?: string; remoteInstallation?: string; workspace?: string; installation?: string}
       output: DashboardSnapshot

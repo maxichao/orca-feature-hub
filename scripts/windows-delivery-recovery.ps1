@@ -121,8 +121,11 @@ switch ($Mode) {
     $package = Join-Path $saved.path 'payload/package'
     # Keep today's live storage and the other installed plugins. Never restore the full lock file over them.
     $result = & $Orca plugin install $package --environment local --json | ConvertFrom-Json
-    if ($LASTEXITCODE -eq 3 -and $result.error.data.fingerprint -match '^ap1-[a-zA-Z0-9_-]+$') {
-      $result = & $Orca plugin install $package --environment local --approve $result.error.data.fingerprint --json | ConvertFrom-Json
+    $fingerprint = $result.error.data.approvalFingerprint
+    if ($LASTEXITCODE -eq 3 -and $result.error.data.pluginKey -eq $key -and
+        $result.error.data.version -eq $saved.version -and $result.error.data.contentIdentity -eq $saved.contentHash -and
+        $fingerprint -match '^ap1-[a-zA-Z0-9_-]+$') {
+      $result = & $Orca plugin install $package --environment local --approve $fingerprint --json | ConvertFrom-Json
     }
     if ($LASTEXITCODE -ne 0 -or -not $result.ok) { throw ('Orca refused rollback: ' + $result.error.code) }
     $entry = Get-Entry $lockFile

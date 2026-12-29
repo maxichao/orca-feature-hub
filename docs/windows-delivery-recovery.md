@@ -13,10 +13,10 @@ $backup = Join-Path $env:APPDATA ('orca/plugin-backups/feature-hub-' + (Get-Date
 
 `payload` holds the immutable installed package, install pointer, approval/source lock data, plugin storage and panel bindings, plugin configuration if present, and filesystem ACL records. `SHA256.json` is kept outside the payload and includes each file’s length and SHA-256. A backup without `COMPLETE` is not usable. The script rejects detected changes during snapshotting; close the plugin panel and try a new directory if it reports a changing file. `Rehearse` restores the copy to a separate scratch directory, compares all hashes, reads the feature-state schema, and validates the recovered package in Orca without changing the live installation.
 
-To restore v0.2.14 code while preserving today's data, set `$backup` to a verified v0.2.14 backup and run:
+To restore v0.2.14 code while preserving today's data, set `$backup` to a verified v0.2.14 backup and `$recovery` to the full path of the current recovery script. If you installed v0.2.15 from its source archive, use the `windows-delivery-recovery.ps1` asset attached to the v0.2.15 Release.
 
 ```powershell
-.\scripts\windows-delivery-recovery.ps1 -Mode Rollback -BackupPath $backup -ConfirmRollback 'ROLLBACK 0.2.14'
+& $recovery -Mode Rollback -BackupPath $backup -ConfirmRollback 'ROLLBACK 0.2.14'
 orca plugin list --environment local --json
 ```
 

@@ -286,13 +286,17 @@ function resetForms(): void {
   set(formMrUrlAtom, '')
 }
 
-function closeCrossAgentDrawer(): void {
+function resetCrossAgentPreview(): void {
   crossPreviewRequestSeq += 1
-  set(crossAgentDrawerFeatureIdAtom, null)
   set(crossPreviewAtom, null)
   set(crossPreviewLoadingAtom, false)
   set(crossPreviewErrorAtom, null)
   set(crossShowPreviewAtom, false)
+}
+
+function closeCrossAgentDrawer(): void {
+  set(crossAgentDrawerFeatureIdAtom, null)
+  resetCrossAgentPreview()
   set(crossUserPromptAtom, '')
 }
 
@@ -435,10 +439,17 @@ function toggleAutoGroupView(): void {
   }
 }
 
+function canPreviewLocalContext(featureId: string, delivery = deliveryFor(featureId)): boolean {
+  if (delivery) return !delivery.plan && !delivery.problem && delivery.ids.length > 0
+  return !targetWindows(featureId) || !!scopeFor(featureId)?.protectedScope
+}
+
 async function loadCrossAgentPreview(
   featureId: string,
   options?: { includeGit?: boolean; includeConversations?: boolean }
 ): Promise<void> {
+  const delivery = deliveryFor(featureId)
+  if (!canPreviewLocalContext(featureId, delivery)) return
   const seq = (crossPreviewRequestSeq += 1)
   const includeGit = options?.includeGit ?? read(crossIncludeGitAtom)
   const includeConversations = options?.includeConversations ?? read(crossIncludeConversationsAtom)
@@ -448,7 +459,7 @@ async function loadCrossAgentPreview(
   try {
     const preview = await plugin.request('feature.previewContext', {
       featureId,
-      ...(deliveryFor(featureId) ? {projectKey:deliveryFor(featureId)!.key} : {}),
+      ...(delivery ? { projectKey: delivery.key } : {}),
       includeGit,
       includeConversations
     })
@@ -475,13 +486,11 @@ function toggleCrossAgentDrawer(featureId: string): void {
   set(feedbackAtom, null)
   set(crossIncludeGitAtom, true)
   set(crossIncludeConversationsAtom, true)
-  set(crossShowPreviewAtom, false)
+  resetCrossAgentPreview()
   set(crossUserPromptAtom, '')
-  set(crossPreviewAtom, null)
-  set(crossPreviewErrorAtom, null)
   set(crossAgentDrawerFeatureIdAtom, featureId)
   void loadBots(featureId)
-  if (deliveryFor(featureId) ? deliveryFor(featureId)?.machine === 'mac' : !targetWindows(featureId) || scopeFor(featureId)?.protectedScope) void loadCrossAgentPreview(featureId, { includeGit: true, includeConversations: true })
+  void loadCrossAgentPreview(featureId, { includeGit: true, includeConversations: true })
 }
 
 function handleToggleCrossContextOption(
@@ -2026,6 +2035,9 @@ function renderCrossAgentDrawer(feature: FeatureGroup, busy: boolean) {
   const includeGit = read(crossIncludeGitAtom)
   const includeConversations = read(crossIncludeConversationsAtom)
   const showPreview = read(crossShowPreviewAtom)
+  const scopeIds = delivery?.ids ?? guarded?.ids ?? []
+  const localScopeLabel = snapshot?.localPlatform === 'win32' ? 'Windows 本机'
+    : snapshot?.localPlatform === 'darwin' || delivery?.machine === 'mac' || guarded?.protectedScope ? 'Mac 本机' : '本机'
 
   return (
     <Box border="accent" radius="sm" padding="xs" gap="xs" background="muted">
@@ -2046,10 +2058,10 @@ function renderCrossAgentDrawer(feature: FeatureGroup, busy: boolean) {
 
       {!feature.developmentLocation && snapshot && featureProjects(feature,snapshot).some(p => p.rule) ? <Select label="交接项目" value={tab?.key || ''} options={featureProjects(feature,snapshot).map(p => ({value:p.key,label:p.name + ' · ' + projectLocationLabel(p,snapshot.localPlatform)}))} onChange={key => {
         update(legacyProjectSelection,old => ({...old,[feature.id]:key}))
-        set(crossPreviewAtom,null)
+        resetCrossAgentPreview()
         set(crossUserPromptAtom,'')
         void loadBots(feature.id)
-        if (deliveryFor(feature.id)?.machine === 'mac') void loadCrossAgentPreview(feature.id)
+        void loadCrossAgentPreview(feature.id)
       }} /> : null}
       {bots === null ? (
         <Spinner label="正在加载 Bot…" />
@@ -2097,7 +2109,9 @@ function renderCrossAgentDrawer(feature: FeatureGroup, busy: boolean) {
         </Row>
       ) : null}
 
-      {!remote && (tab || guarded?.protectedScope) ? <Text size="xs">{['本次 Mac 范围：' + (delivery?.ids || guarded?.ids || []).map(id => snapshot?.workspaces[id]?.path).join('、'),feature.developmentLocation ? '' : '其他项目请单独预览。'].join(' ')}</Text> : null}
+      {!remote && !delivery?.plan && (tab || guarded?.protectedScope) && scopeIds.length > 0 ? (
+        <Text size="xs">{`本次 ${localScopeLabel} 范围：${scopeIds.map(id => snapshot?.workspaces[id]?.path).join('、')}${feature.developmentLocation ? '' : ' 其他项目请单独预览。'}`}</Text>
+      ) : null}
       {!remote && <Stack gap="xs">
         <Checkbox
           label="带入各仓 Git 提交与改动"
@@ -2576,12 +2590,15 @@ export function setup(ctx: PanelContext): void {
       set(loadingAtom, false)
     })
   )
-  void refreshSnapshot(true)
   const initialCrossDrawerId = read(crossAgentDrawerFeatureIdAtom)
-  if (initialCrossDrawerId) {
+  if (initialCrossDrawerId) resetCrossAgentPreview()
+  const initialPreviewSeq = crossPreviewRequestSeq
+  void refreshSnapshot(true).then(() => {
+    if (!initialCrossDrawerId || read(crossAgentDrawerFeatureIdAtom) !== initialCrossDrawerId ||
+        crossPreviewRequestSeq !== initialPreviewSeq) return
     void loadBots(initialCrossDrawerId)
-    if (deliveryFor(initialCrossDrawerId) ? deliveryFor(initialCrossDrawerId)?.machine === 'mac' : !targetWindows(initialCrossDrawerId) || scopeFor(initialCrossDrawerId)?.protectedScope) void loadCrossAgentPreview(initialCrossDrawerId)
-  }
+    void loadCrossAgentPreview(initialCrossDrawerId)
+  })
 }
 
 export default function Panel() {

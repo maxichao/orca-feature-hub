@@ -824,6 +824,73 @@ describe('panel UI', () => {
     await view.unmount()
   })
 
+  test('loads each valid local two-repo preview on first open and blocks mismatched branches', async () => {
+    for (const [platform, location, pm, label] of [
+      ['win32', 'windows', 'PM-win', 'Windows 本机'],
+      ['darwin', 'mac', 'PM-mac', 'Mac 本机']
+    ] as const) {
+      const snapshot = buildMockSnapshot({ localPlatform: platform })
+      const original = snapshot.features[0]
+      const local = {
+        ...original, developmentLocation: location,
+        workspacePins: original.workspaceIds.map(workspaceId => {
+          const ws = snapshot.workspaces[workspaceId]
+          assert.ok(ws.projectId && ws.branch)
+          return { workspaceId, projectId: ws.projectId, path: ws.path, branch: ws.branch }
+        })
+      }
+      snapshot.features = [
+        local,
+        { ...local, id: 'feat-two', name: '结算通知' },
+        { ...local, id: 'feat-mismatch', name: '分支冲突',
+          workspacePins: [{ ...local.workspacePins[0], branch: 'feature/other' }, local.workspacePins[1]] }
+      ]
+      const otherBot = pm === 'PM-win' ? 'PM-mac' : 'PM-win'
+      const inputs: unknown[] = []
+      const view = await mount(panel, { host: mockHost({ requests: {
+        'hub.snapshot': () => snapshot,
+        'bot.list': () => [otherBot, pm].map(name => ({ id: name, name, paused: false, agent: 'codex', specialty: null })),
+        'feature.previewContext': input => {
+          inputs.push(input)
+          return {
+            featureId: input.featureId, repoCount: 2, commitCount: 0, dirtyRepoCount: 0,
+            conversationCount: 0, defaultTargetWorkspaceId: 'ws-order', availableTargets: [],
+            previewMarkdown: 'preview for ' + input.featureId, contextFilePath: '/tmp/mock-context.md'
+          }
+        }
+      } }) })
+      const preview = { type: 'Button' as const, text: '预览上下文' }
+      const submit = { type: 'Button' as const, text: '交给 Bot' }
+      const open = async (index: number) => {
+        const button = view.findAll({ type: 'Button', text: '跨仓智能体' })[index]
+        assert.ok(button)
+        await view.press(button)
+      }
+      await open(0)
+      assert.equal(view.valueOf({ label: '目标 Bot' }), JSON.stringify([null, pm]))
+      assert.ok(view.find({ text: `本次 ${label} 范围：/repos/order-wt、/repos/pay-wt` }))
+      assert.equal(view.find(preview)?.disabled, false)
+      assert.equal(view.find(submit)?.disabled, false)
+      await view.press(preview)
+      assert.ok(view.find({ text: 'preview for feat-1' }))
+
+      await open(1)
+      assert.equal(view.find({ text: 'preview for feat-1' }), null)
+      await view.press(preview)
+      assert.ok(view.find({ text: 'preview for feat-two' }))
+
+      await open(2)
+      assert.equal(view.find(preview)?.disabled, true)
+      assert.equal(view.find(submit)?.disabled, true)
+      assert.deepEqual(inputs, ['feat-1', 'feat-two'].map(featureId => ({
+        featureId, projectKey: JSON.stringify(['requirement', featureId, location]),
+        includeGit: true, includeConversations: true
+      })))
+      assert.deepEqual(view.errors, [])
+      await view.unmount()
+    }
+  })
+
   test('supports cross-repo context agent drawer, preview toggles, launch, focus switch, and unbind', async () => {
     const previewInputs: unknown[] = []
     const launchInputs: unknown[] = []

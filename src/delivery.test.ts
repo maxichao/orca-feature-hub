@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { deliveryBoard } from './delivery-board'
-import { acceptedFingerprint, dispatchKey, evidenceLifetime, readReport, type DeliveryCandidate, type DeliveryCard, type DeliveryMessage, type MergeTarget } from './delivery'
+import { acceptedFingerprint, dispatchKey, evidenceLifetime, readReport, type DeliveryCandidate, type DeliveryCard, type DeliveryMessage, type DeliveryTakeoverScan, type MergeTarget } from './delivery'
 import { deliveryScope } from './delivery-scope'
 import type { DashboardSnapshot, FeatureGroup } from './protocol'
 
@@ -22,13 +22,15 @@ function fixture(initial = projects.slice(0, 2)) {
   const reject = new Set<string>()
   const head = new Map(projects.map(p => [p.key, commit]))
   const production = new Set<string>()
+  const scans = new Map<string, DeliveryTakeoverScan>()
+  let archiveCalls = 0
   let lost = false
   const board = deliveryBoard({
     now: () => now,
     load: async () => structuredClone(cards),
     save: async next => { cards = structuredClone(next) },
     context: async () => context,
-    inspect: async (_id, project) => ({key: project.key, commit: head.get(project.key)!, summary: 'Existing delivery commit', state: 'ready', detail: 'verified', release: 'unmerged', master: 'unmerged'}),
+    inspect: async (_id, project) => scans.get(project.key) ?? ({key: project.key, commit: head.get(project.key)!, summary: 'Existing delivery commit', state: 'ready', detail: 'verified', release: 'unmerged', master: 'unmerged'}),
     locate: async (_id, project) => ({path: project.key}),
     bot: async machine => ({bot: 'PM-' + machine}),
     send: async message => {
@@ -38,7 +40,7 @@ function fixture(initial = projects.slice(0, 2)) {
     },
     report: async message => replies.has(message.token) ? {chat: message.token, raw: replies.get(message.token)} : null,
     open: async () => {},
-    archive: async () => { context.archived = true },
+    archive: async () => { archiveCalls++; context.archived = true },
     git: {
       verifiedHead: async located => head.get(located.key) === located.commit,
       preview: async located => ({...located, targetCommit, remote: 'origin', url: 'isolated'}),
@@ -68,7 +70,7 @@ function fixture(initial = projects.slice(0, 2)) {
     assert.ok(view.card && acceptedFingerprint(view.card, now))
     return view.card
   }
-  return {board, context, sends, pushes, reject, head, production, finish, accept, cards: () => cards,
+  return {board, context, sends, pushes, reject, head, production, scans, finish, accept, cards: () => cards, archiveCalls: () => archiveCalls,
     setLost: () => { lost = true }, age: () => { now += evidenceLifetime + 1 }}
 }
 
@@ -157,6 +159,48 @@ test('legacy card scan supplies commits and takeover needs no manual SHA or disp
   assert.equal(adopted.card?.projects.length, 2)
   assert.equal((await f.board.handle({id, action: 'preview', target: 'master'})).plan?.rows.length, 2)
   assert.equal(f.sends.length, 0)
+})
+
+test('legacy archive rechecks an empty-notes card and snapshots existing commits without creating acceptance evidence', async () => {
+  const f = fixture()
+  f.context.notes = ''
+  for (const project of f.context.candidates) f.scans.set(project.key, {key: project.key, commit, targetCommit, summary: 'Existing commit', state: 'ready',
+    detail: 'verified', release: 'unmerged', master: 'merged'})
+  const preview = await f.board.handle({id, action: 'scan'})
+  assert.ok(preview.takeover?.every(row => row.master === 'merged'))
+  const result = await f.board.handle({id, action: 'archiveLegacy'})
+  assert.equal(result.card?.version, 0)
+  assert.equal(result.card?.projects.length, 0)
+  assert.deepEqual(result.card?.legacySnapshot?.proof.map(row => row.commit), [commit, commit])
+  assert.deepEqual(result.card?.legacySnapshot?.proof.map(row => row.targetCommit), [targetCommit, targetCommit])
+  assert.equal(result.card?.accepted, undefined)
+  assert.equal(result.card?.evidence && Object.keys(result.card.evidence).length, 0)
+  assert.equal(f.sends.length, 0)
+  assert.equal(f.archiveCalls(), 1)
+  await assert.rejects(f.board.handle({id, action: 'archiveLegacy'}), /归档交付不能修改/)
+  assert.equal(f.archiveCalls(), 1)
+})
+
+test('legacy archive blocks partial, unknown, dirty, and wrong-branch evidence', async () => {
+  for (const failure of [
+    {state: 'ready', master: 'unmerged'},
+    {state: 'unknown', master: 'unknown'},
+    {state: 'dirty', master: 'merged'},
+    {state: 'drift', master: 'merged'}
+  ] as const) {
+    const f = fixture()
+    f.context.notes = ''
+    for (const project of f.context.candidates) f.scans.set(project.key, {key: project.key, commit, targetCommit, summary: 'Existing commit',
+      state: 'ready', detail: 'verified', release: 'unmerged', master: 'merged'})
+    const blocked = f.context.candidates[1]
+    f.scans.set(blocked.key, {key: blocked.key, commit, targetCommit, summary: 'Existing commit', state: failure.state,
+      detail: 'not verified', release: 'unmerged', master: failure.master})
+    await assert.rejects(f.board.handle({id, action: 'archiveLegacy'}), /逐仓核验未通过/)
+    assert.equal(f.context.archived, false)
+    assert.equal(f.cards()[id]?.legacySnapshot, undefined)
+    assert.equal(f.archiveCalls(), 0)
+    assert.equal(f.sends.length, 0)
+  }
 })
 
 test('rejects reports copied across sessions or with an unrelated latest turn', () => {

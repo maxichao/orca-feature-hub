@@ -44,6 +44,8 @@ export type DeliveryCard = {
   accepted?: { fingerprint: string; at: number }
   results?: { target: MergeTarget; fingerprint: string; rows: MergeResult[] }
   snapshot?: { at: number; version: number; projects: DeliveryProject[]; evidence: Record<string, Evidence>; integration: DeliveryMessage; integrationEvidence: NonNullable<DeliveryCard['integrationEvidence']>; acceptedAt: number; proof: ProductionProof[] }
+  /** Read-only archive of a legacy feature whose existing commits are already on every remote master. */
+  legacySnapshot?: { at: number; projects: DeliveryCandidate[]; proof: ProductionProof[] }
   archivePending?: boolean
   /** Read-only adoption of an already reviewed feature branch. No dispatch or test evidence is fabricated. */
   takeover?: { fingerprint: string; at: number; commits: Record<string, string> }
@@ -63,10 +65,10 @@ export type DeliveryView = {
 
 export type DeliveryTakeoverRow = DeliveryDraft & { commit: string }
 export type RemoteContainment = 'merged' | 'unmerged' | 'unknown'
-export type DeliveryTakeoverScan = { key: string; commit?: string; summary?: string; state: 'ready' | 'dirty' | 'drift' | 'unknown'; detail: string; release: RemoteContainment; master: RemoteContainment }
+export type DeliveryTakeoverScan = { key: string; commit?: string; targetCommit?: string; summary?: string; state: 'ready' | 'dirty' | 'drift' | 'unknown'; detail: string; release: RemoteContainment; master: RemoteContainment }
 
 export type DeliveryAction = { id: string } & (
-  | { action: 'view' | 'refresh' | 'suggest' | 'dispatch' | 'integrate' | 'openIntegration' | 'accept' | 'archive' | 'reopen' | 'scan' }
+  | { action: 'view' | 'refresh' | 'suggest' | 'dispatch' | 'integrate' | 'openIntegration' | 'accept' | 'archive' | 'archiveLegacy' | 'reopen' | 'scan' }
   | { action: 'takeover'; confirmation: string; rows?: DeliveryTakeoverRow[] }
   | { action: 'scope'; expected: number; rows: DeliveryDraft[] }
   | { action: 'recheck'; key: string }

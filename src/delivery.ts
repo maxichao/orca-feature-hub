@@ -45,6 +45,8 @@ export type DeliveryCard = {
   results?: { target: MergeTarget; fingerprint: string; rows: MergeResult[] }
   snapshot?: { at: number; version: number; projects: DeliveryProject[]; evidence: Record<string, Evidence>; integration: DeliveryMessage; integrationEvidence: NonNullable<DeliveryCard['integrationEvidence']>; acceptedAt: number; proof: ProductionProof[] }
   archivePending?: boolean
+  /** Read-only adoption of an already reviewed feature branch. No dispatch or test evidence is fabricated. */
+  takeover?: { fingerprint: string; at: number; commits: Record<string, string> }
 }
 
 export type DeliveryDraft = Pick<DeliveryProject, 'key' | 'task' | 'acceptance'>
@@ -58,8 +60,11 @@ export type DeliveryView = {
   production?: ProductionProof[]
 }
 
+export type DeliveryTakeoverRow = DeliveryDraft & { commit: string }
+
 export type DeliveryAction = { id: string } & (
   | { action: 'view' | 'refresh' | 'suggest' | 'dispatch' | 'integrate' | 'openIntegration' | 'accept' | 'archive' | 'reopen' }
+  | { action: 'takeover'; confirmation: string; rows: DeliveryTakeoverRow[] }
   | { action: 'scope'; expected: number; rows: DeliveryDraft[] }
   | { action: 'recheck'; key: string }
   | { action: 'policy'; autoRelease: boolean; autoArchive: boolean }
@@ -127,7 +132,9 @@ export function evidenceFingerprint(card: DeliveryCard, now: number) {
 
 export function acceptedFingerprint(card: DeliveryCard, now: number) {
   const evidence = evidenceFingerprint(card, now)
-  return evidence && card.integrationPassed === evidence && card.accepted?.fingerprint === evidence ? evidence : ''
+  if (evidence && card.integrationPassed === evidence && card.accepted?.fingerprint === evidence) return evidence
+  return card.takeover && card.takeover.at <= now && card.takeover.fingerprint === 'takeover:' + JSON.stringify(Object.entries(card.takeover.commits).sort())
+    ? card.takeover.fingerprint : ''
 }
 
 type RecordValue = Record<string, unknown>

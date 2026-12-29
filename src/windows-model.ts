@@ -1,6 +1,7 @@
 import type { FeatureStatus } from './protocol'
 export type RemoteItem = { id: string; name: string; projectId?: string; branch?: string }
-export type WindowsCard = { id: string; name: string; status: FeatureStatus; notes: string; workspaceIds: string[]; branchRefs: { projectId: string; branch: string }[] }
+export type WindowsWorkspacePin = { workspaceId: string; projectId: string; branch: string }
+export type WindowsCard = { id: string; name: string; status: FeatureStatus; notes: string; workspaceIds: string[]; branchRefs: { projectId: string; branch: string }[]; workspacePins?: WindowsWorkspacePin[] }
 export type WindowsMirror = {
   hostId: string; installationId: string; updatedAt: number
   localLocations?: Record<string, Pick<import('./protocol').FeatureGroup,'developmentLocation'|'locationMappings'>>
@@ -24,7 +25,8 @@ export function mirrorFeatures(mirror?: WindowsMirror): import('./protocol').Fea
     workspaceIds: [], branchRefs: [], mrLinks: [], createdAt: 0, updatedAt: mirror.updatedAt,
     remoteRefs: [...card.workspaceIds.map(id => ({hostId: mirror.hostId, kind:'workspace' as const, id})),
       ...Array.from(new Set(card.branchRefs.map(b => b.projectId))).map(id => ({hostId:mirror.hostId, kind:'project' as const,id}))],
-    windowsBranches: card.branchRefs
+    windowsBranches: card.branchRefs,
+    ...(card.workspacePins?.length ? {windowsWorkspacePins:card.workspacePins} : {})
   }))
 }
 

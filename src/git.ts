@@ -246,6 +246,16 @@ export async function collectGitStatuses(
   return results
 }
 
+/** Reads the actual worktree HEAD without touching the index or worktree. */
+export async function currentWorkspaceBranch(cwd: string): Promise<string | null> {
+  try {
+    const result = await defaultExecGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], cwd, 3000)
+    return result.stdout.trim() || null
+  } catch {
+    return null
+  }
+}
+
 /** Lists local Git branches (`refs/heads`) in one repository, degrading gracefully on errors. */
 export async function listLocalBranches(
   cwd: string,

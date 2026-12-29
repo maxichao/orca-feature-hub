@@ -225,11 +225,27 @@ function normalizeFeature(raw: unknown): FeatureGroup | null {
     ...(raw.developmentLocation === 'mac' || raw.developmentLocation === 'windows' ? {developmentLocation:raw.developmentLocation} : {}),
     ...(Array.isArray(raw.remoteRefs) ? {remoteRefs: remoteRefs(raw.remoteRefs)} : {}),
     workspaceIds,
+    ...(Array.isArray(raw.workspacePins) ? { workspacePins: normalizeWorkspacePins(raw.workspacePins, workspaceIds) } : {}),
     branchRefs,
     crossAgent,
     createdAt,
     updatedAt
   }
+}
+
+function normalizeWorkspacePins(raw: unknown, workspaceIds: readonly string[]): NonNullable<FeatureGroup['workspacePins']> {
+  const pins: NonNullable<FeatureGroup['workspacePins']> = []
+  if (!Array.isArray(raw)) return pins
+  for (const item of raw) {
+    if (!isRecord(item)) continue
+    const { workspaceId, projectId, path, branch } = item
+    if (typeof workspaceId === 'string' && workspaceIds.includes(workspaceId) &&
+        typeof projectId === 'string' && projectId && typeof path === 'string' && path &&
+        typeof branch === 'string' && branch && !pins.some(pin => pin.workspaceId === workspaceId)) {
+      pins.push({ workspaceId, projectId, path, branch })
+    }
+  }
+  return pins
 }
 
 function normalizeFocus(raw: unknown): FocusState | null {
@@ -313,6 +329,7 @@ export function createFeature(
     remoteRefs?: FeatureGroup['remoteRefs']
     notes?: string
     workspaceIds?: string[]
+    workspacePins?: FeatureGroup['workspacePins']
     branchRefs?: FeatureBranchRef[]
     mrLinks?: { label: string; url: string }[]
   },
@@ -342,6 +359,7 @@ export function createFeature(
     notes: (input.notes ?? '').trim(),
     mrLinks,
     workspaceIds: dedupeStrings(input.workspaceIds ?? []),
+    ...(input.workspacePins ? {workspacePins: normalizeWorkspacePins(input.workspacePins, input.workspaceIds ?? [])} : {}),
     branchRefs: dedupeBranchRefs(input.branchRefs ?? []),
     crossAgent: null,
     createdAt: now,
@@ -366,6 +384,8 @@ export function updateFeature(
     developmentLocation?: FeatureGroup['developmentLocation']
     remoteRefs?: FeatureGroup['remoteRefs']
     notes?: string
+    workspaceIds?: string[]
+    workspacePins?: FeatureGroup['workspacePins']
   },
   now = Date.now()
 ): { state: FeatureHubStoredState; feature: FeatureGroup } {
@@ -389,6 +409,8 @@ export function updateFeature(
     ...locationField(input.developmentLocation),
     ...(input.locationMappings ? {locationMappings:input.locationMappings} : {}),
     ...(input.remoteRefs ? {remoteRefs: remoteRefs(input.remoteRefs)} : {}),
+    ...(input.workspaceIds ? {workspaceIds: dedupeStrings(input.workspaceIds)} : {}),
+    ...(input.workspacePins || prev.workspacePins ? {workspacePins: normalizeWorkspacePins(input.workspacePins ?? prev.workspacePins, input.workspaceIds ?? prev.workspaceIds)} : {}),
     updatedAt: now
   }
   const features = [...state.features]
@@ -416,7 +438,7 @@ export function deleteFeature(
 export function attachItemsToFeature(
   state: FeatureHubStoredState,
   featureId: string,
-  items: { workspaceIds?: readonly string[]; branchRefs?: readonly FeatureBranchRef[] },
+  items: { workspaceIds?: readonly string[]; branchRefs?: readonly FeatureBranchRef[]; workspacePins?: FeatureGroup['workspacePins'] },
   now = Date.now()
 ): { state: FeatureHubStoredState; feature: FeatureGroup } {
   const idx = state.features.findIndex((f) => f.id === featureId)
@@ -429,6 +451,7 @@ export function attachItemsToFeature(
   const updated: FeatureGroup = {
     ...prev,
     workspaceIds: mergedWorkspaces,
+    ...(items.workspacePins ? {workspacePins: normalizeWorkspacePins([...items.workspacePins, ...(prev.workspacePins ?? [])], mergedWorkspaces)} : {}),
     branchRefs: mergedBranchRefs,
     updatedAt: now
   }

@@ -1182,6 +1182,41 @@ describe('panel UI', () => {
   })
 })
 
+test('local picker keeps multiple workspaces and real branch choices across searches and reopening', async () => {
+  let snapshot = buildMockSnapshot({projectBranches:{'p-order':['main','release']}})
+  const original = snapshot.features[0]
+  const host = mockHost({requests:{
+    'hub.snapshot':() => snapshot,
+    'feature.update':input => {
+      const feature = {...original,...input}
+      snapshot = {...snapshot,features:[feature,...snapshot.features.slice(1)]}
+      return {feature,snapshot}
+    }
+  }})
+  const view = await mount(panel,{host})
+  await view.press(view.findAll({text:'编辑'})[0])
+  await view.type({label:'搜索项目'},'ORDER',{replace:true})
+  const field = {label:'order-service · order-pay · 分支'}
+  assert.equal(view.valueOf(field),'feature/order-pay')
+  await view.select(field,'release')
+  assert.ok(view.find({text:/分支冲突/}))
+  await view.type({label:'搜索项目'},'does-not-exist',{replace:true})
+  assert.ok(view.find({type:'EmptyState',label:'没有匹配的项目'}) || view.find({type:'EmptyState'})?.props.title === '没有匹配的项目')
+  await view.type({label:'搜索项目'},'PAYMENT',{replace:true})
+  assert.ok(view.find({text:/已选 2/}))
+  await view.press({text:'保存修改'})
+  assert.deepEqual(snapshot.features[0].workspaceIds,['ws-order','ws-pay'])
+  assert.equal(snapshot.features[0].workspacePins?.[0]?.branch,'release')
+  await view.press(view.findAll({text:'编辑'})[0])
+  await view.type({label:'搜索项目'},'order',{replace:true})
+  assert.equal(view.valueOf(field),'release')
+  await view.press({text:'清空选择'})
+  await view.press({text:'保存修改'})
+  assert.deepEqual(snapshot.features[0].workspaceIds,[])
+  assert.deepEqual(snapshot.features[0].workspacePins,[])
+  await view.unmount()
+})
+
 test('the location radio is available before projects, cancellation discards it, and edits stay scoped',async () => {
   let snapshot = buildMockSnapshot()
   const original = snapshot.features[0]

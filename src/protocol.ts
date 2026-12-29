@@ -74,12 +74,14 @@ export type FeatureGroup = {
   locationMappings?: import('./mac-policy').MacRule[]
   remoteRefs?: RemoteSelection[]
   windowsBranches?: FeatureBranchRef[]
+  windowsWorkspacePins?: import('./windows-model').WindowsWorkspacePin[]
   id: string
   name: string
   status: FeatureStatus
   notes: string
   mrLinks: MrLink[]
   workspaceIds: string[]
+  workspacePins?: import('./workspace-picker').WorkspacePin[]
   branchRefs: FeatureBranchRef[]
   crossAgent?: FeatureCrossAgent | null
   createdAt: number
@@ -213,6 +215,7 @@ export type DashboardSnapshot = {
   workspaces: Record<string, WorkspaceSnapshot>
   unassignedWorkspaces: WorkspaceSnapshot[]
   localBranches: LocalBranchSnapshot[]
+  projectBranches?: Record<string, string[]>
   projects: ProjectSnapshot[]
   autoGroups: AutoGroupCandidate[]
   focus: FocusSummary | null
@@ -325,6 +328,7 @@ declare module 'orca' {
         remoteRefs?: RemoteSelection[]
         notes?: string
         workspaceIds?: string[]
+        workspacePins?: FeatureGroup['workspacePins']
         branchRefs?: FeatureBranchRef[]
         mrLinks?: { label: string; url: string }[]
       }
@@ -340,6 +344,8 @@ declare module 'orca' {
         status?: FeatureStatus
         remoteRefs?: RemoteSelection[]
         notes?: string
+        workspaceIds?: string[]
+        workspacePins?: FeatureGroup['workspacePins']
       }
       output: { feature: FeatureGroup; snapshot: DashboardSnapshot }
     }
@@ -356,6 +362,7 @@ declare module 'orca' {
         featureId: string
         workspaceIds?: string[]
         branchRefs?: FeatureBranchRef[]
+        workspacePins?: FeatureGroup['workspacePins']
       }
       output: { feature: FeatureGroup; snapshot: DashboardSnapshot }
     }

@@ -1,5 +1,6 @@
 import type { DashboardSnapshot, FeatureGroup } from './protocol'
 import type { RemoteSelection } from './windows-model'
+import { selectedPins, workspacePinProblem } from './workspace-picker'
 
 export type MacRule = {
   host: string | null
@@ -15,6 +16,7 @@ export type MacRule = {
   knownWorkspaces: string[]
 }
 export const localInstruction = '仅在 Mac 开发。PM-mac 只可使用本机 Worker，不得转派 Windows。'
+export const windowsLocalInstruction = '仅在此 Windows 主机开发。PM-win 只可使用下列已核对的本机工作区。'
 export function local(host?: string | null) { return !host || host === 'local' }
 
 export function projectScope(f: FeatureGroup, s: DashboardSnapshot) {
@@ -61,7 +63,8 @@ export function projectScope(f: FeatureGroup, s: DashboardSnapshot) {
       protectedScope = true
       if (!mirror || mirror.installationId !== rule.installation || !mirror.projects.some(p => p.id === rule.project) ||
           project !== rule.project) { uncertain = true; problems.push(repair); continue }
-      const branches = ref.kind === 'workspace' ? [item?.branch] : (f.windowsBranches || []).filter(b => b.projectId === project).map(b => b.branch)
+      const pin = f.windowsWorkspacePins?.find(p => p.workspaceId === ref.id)
+      const branches = ref.kind === 'workspace' ? [pin?.branch || item?.branch] : (f.windowsBranches || []).filter(b => b.projectId === project).map(b => b.branch)
       for (const branch of branches.length ? branches : [undefined]) resolve(rule, branch)
     } else if (!project && candidates.length) { uncertain = true; protectedScope = true; problems.push(repair) }
     else remote.push(ref)
@@ -108,7 +111,7 @@ export function featureProjects(feature: FeatureGroup, snapshot: DashboardSnapsh
     const key = JSON.stringify([sourceHost,sourceId])
     const existing = tabs.get(key)
     if (existing) return existing.feature
-    const scoped = {...feature, workspaceIds:[], branchRefs:[], remoteRefs:[], windowsBranches:[], notes:'', mrLinks:[]}
+    const scoped = {...feature, workspaceIds:[] as string[], branchRefs:[], remoteRefs:[], windowsBranches:[], notes:'', mrLinks:[]}
     tabs.set(key,{key, host:sourceHost, project:sourceId, name:name || id, machine:rule ? rule.machine || 'mac' : host ? 'windows' : 'mac', rule, feature:scoped})
     return scoped as FeatureGroup
   }
@@ -136,7 +139,20 @@ export function featureProjects(feature: FeatureGroup, snapshot: DashboardSnapsh
 export function projectDelivery(tab: ProjectTab, snapshot: DashboardSnapshot) {
   const mirror = snapshot.windows
   const rule = tab.rule
+  const pins = selectedPins(tab.feature)
+  if (pins.length && snapshot.localPlatform === 'win32' && !tab.host && !rule?.remoteProject && !tab.feature.remoteRefs?.length) {
+    if (tab.machine !== 'windows') return {ids:[],problem:'所选工作区在 Windows；请选择 Windows 开发位置',plan:null}
+    const problem = pins.map(pin => workspacePinProblem(pin,snapshot.workspaces[pin.workspaceId])).find(Boolean)
+    if (problem) return {ids:[],problem,plan:null}
+    const ids = tab.feature.workspaceIds.filter(id => {
+      const ws = snapshot.workspaces[id]
+      return ws?.projectId === tab.project && ws.kind === 'worktree' && local(ws.hostId)
+    })
+    return ids.length ? {ids,problem:'',plan:null} : {ids,problem:'请选择本机 Windows 工作区',plan:null}
+  }
   if (tab.machine === 'mac') {
+    const problem = pins.map(pin => workspacePinProblem(pin,snapshot.workspaces[pin.workspaceId])).find(Boolean)
+    if (problem) return {ids:[],problem,plan:null}
     const active = rule || {host:tab.host,project:tab.project,knownWorkspaces:[]}
     const rules = [active]
     if (!tab.host && rule?.remoteProject && tab.feature.remoteRefs?.length) {
@@ -158,10 +174,25 @@ export function projectDelivery(tab: ProjectTab, snapshot: DashboardSnapshot) {
   if (locked) return {ids:[],problem:'该仓库已限定在 Mac 开发，请核对项目绑定',plan:null}
   const refs = tab.feature.remoteRefs || []
   const lines = [target.name + ' [' + id + ']']
-  for (const ref of refs.filter(r => r.kind === 'workspace')) {
+  const explicitWorkspaces = refs.filter(r => r.kind === 'workspace')
+  const chosen = new Set<string>()
+  for (const ref of explicitWorkspaces) {
     const w = mirror.workspaces.find(item => item.id === ref.id && item.projectId === id)
     if (!w) return {ids:[],problem:'Windows 工作区身份已变化，请刷新关联',plan:null}
+    const pin = tab.feature.windowsWorkspacePins?.find(p => p.workspaceId === w.id)
+    if (pin && (pin.projectId !== w.projectId || pin.branch !== w.branch))
+      return {ids:[],problem:'Windows 工作区分支冲突：' + w.name + ' 应检出「' + pin.branch + '」',plan:null}
+    chosen.add(w.id)
     lines.push([w.name,w.branch,w.id].filter(Boolean).join(' · '))
+  }
+  for (const pin of pins) {
+    const matches = mirror.workspaces.filter(w => w.projectId === id && w.branch === pin.branch &&
+      (!explicitWorkspaces.length || chosen.has(w.id)))
+    if (matches.length !== 1)
+      return {ids:[],problem:'Windows 工作区分支冲突：请关联唯一检出「' + pin.branch + '」的工作区',plan:null}
+    const w = matches[0]
+    if (!chosen.has(w.id)) lines.push([w.name,w.branch,w.id].join(' · '))
+    chosen.add(w.id)
   }
   for (const b of tab.feature.windowsBranches || []) lines.push('分支 ' + b.branch)
   return {ids:[],problem:'',plan:{host,installation:mirror.installationId,subject:'Windows 项目交接',body:lines.join('\n')}}

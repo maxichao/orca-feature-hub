@@ -196,6 +196,46 @@ function createFixtureWorkspaces(): MockWorkspace[] {
   ]
 }
 
+test('persisted workspace pin checks live HEAD and never launches into a different branch', async () => {
+  const root = mkdtempSync(join(tmpdir(),'feature-hub-picker-'))
+  const path = initTempGitRepo(root,'picker','main')
+  const project = {id:'p-picker',name:'Picker',kind:'git' as const,path,hostId:'local'}
+  const ws = {id:'ws-picker',name:'Picker',kind:'worktree' as const,path,projectId:project.id,project:project.name,hostId:'local',branch:'main'}
+  const calls: string[] = []
+  const host = mockHost({results:{
+    'project.list':()=>({projects:[project],truncated:false}),
+    'workspace.list':()=>({workspaces:[ws],truncated:false}),
+    'workspace.readContext':()=>null,
+    'agents.list':()=>({agents:[]}),
+    'statusBar.update':()=>({ok:true}),
+    'workspace.open':({workspaceId})=>{calls.push(workspaceId);return {opened:true}}
+  }})
+  let worker = await mountWorker(main,{host})
+  try {
+    runGitSync(path,['branch','release'])
+    const pin = {workspaceId:ws.id,projectId:project.id,path,branch:'main'}
+    const created = await worker.request('feature.create',{name:'Picker fixture',workspaceIds:[ws.id],workspacePins:[pin]})
+    const featureId = created.feature.id
+    assert.ok(created.snapshot.projectBranches?.[project.id].includes('release'))
+    await worker.deactivate()
+    worker = await mountWorker(main,{host})
+    const snapshot = await worker.request('hub.snapshot',{})
+    assert.deepEqual(snapshot.features[0].workspacePins,[pin])
+    assert.equal((await worker.request('workspace.open',{featureId,workspaceId:ws.id})).opened,true)
+    runGitSync(path,['switch','release'])
+    writeFileSync(join(path,'README.md'),'uncommitted fixture','utf8')
+    await assert.rejects(worker.request('agent.launch',{featureId,workspaceId:ws.id,agent:'codex',surface:'terminal'}),/分支冲突/)
+    assert.deepEqual(calls,[ws.id])
+    assert.equal(runGitSync(path,['branch','--show-current']),'release')
+    assert.equal(readFileSync(join(path,'README.md'),'utf8'),'uncommitted fixture')
+    const cleared = await worker.request('feature.update',{id:featureId,workspaceIds:[],workspacePins:[]})
+    assert.deepEqual(cleared.feature.workspacePins,[])
+  } finally {
+    await worker.deactivate()
+    rmSync(root,{recursive:true,force:true})
+  }
+})
+
 describe('git helpers', () => {
   test('parses porcelain dirty count, ahead/behind, and local branch refs accurately', () => {
     assert.equal(parsePorcelainDirtyCount(''), 0)

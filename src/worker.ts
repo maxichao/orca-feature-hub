@@ -1,4 +1,4 @@
-import { requirementDelivery, featureProjects, projectDelivery, localFeature, localInstruction, projectScope, remotePlan, type MacRule } from './mac-policy'
+import { requirementDelivery, featureProjects, projectDelivery, localFeature, localInstruction, windowsLocalInstruction, projectScope, remotePlan, type MacRule } from './mac-policy'
 import { collectWindows, loadWindowsSource, windowsSync } from './windows-sync'
 import { mirrorFeatures } from './windows-model'
 import { mirrorCipher } from './windows-cache'
@@ -20,10 +20,12 @@ import {
 import {
   collectGitStatuses,
   collectLocalBranches,
+  currentWorkspaceBranch,
   isLocalHost,
   safeCheckoutBranch,
   type ScannedLocalBranch
 } from './git'
+import {selectedPins, workspacePinProblem} from './workspace-picker'
 import type {
   AgentState,
   AgentSummary,
@@ -977,7 +979,7 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
     if (!tab) throw Error('项目范围已变化，请选择交接项目并重新预览')
     const delivery = projectDelivery(tab,snapshot)
     if (delivery.problem) throw Error(delivery.problem)
-    return {tab,...delivery}
+    return {tab,machine:tab.machine,...delivery}
   }
   let routeTail = Promise.resolve()
   function route<T>(operation: () => Promise<T>) {
@@ -985,9 +987,21 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
     routeTail = result.then(() => undefined, () => undefined)
     return result
   }
+  async function verifyWorkspacePins(feature: FeatureGroup, snapshot?: DashboardSnapshot | null, ids = feature.workspaceIds) {
+    const pins = selectedPins(feature).filter(pin => ids.includes(pin.workspaceId))
+    if (!pins.length) return
+    const inventory = snapshot?.workspaces || (await buildSnapshot({cachedOnly:true})).workspaces
+    const problems = await Promise.all(pins.map(async pin => {
+      const ws = inventory[pin.workspaceId]
+      const problem = workspacePinProblem(pin,ws)
+      return problem || workspacePinProblem(pin,{...ws,branch:await currentWorkspaceBranch(ws.path)})
+    }))
+    const problem = problems.find(Boolean)
+    if (problem) throw Error(problem)
+  }
   async function checkWorkspace(workspaceId: string, featureId?: string) {
     const snapshot = await buildSnapshot({cachedOnly:true})
-    if (!snapshot.macRules?.length && !snapshot.features.some(f => f.developmentLocation) && !mirrorFeatures(snapshot.windows).some(f => f.developmentLocation)) return
+    if (!snapshot.macRules?.length && !snapshot.features.some(f => f.developmentLocation || selectedPins(f).length) && !mirrorFeatures(snapshot.windows).some(f => f.developmentLocation)) return
     const ws = snapshot.workspaces[workspaceId]
     if (!ws) throw Error('工作区身份已失效，请重新选择')
     if (snapshot.macRules?.some(r => r.machine === 'windows' && isLocalHost(ws.hostId) && (r.repo === ws.projectId || (!r.host && r.project === ws.projectId)))) throw Error('此项目已切到 Windows，请交接 PM-win')
@@ -996,9 +1010,12 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
       (f.developmentLocation && (f.branchRefs.some(b => b.projectId === ws.projectId && b.branch === ws.branch) || f.locationMappings?.some(r => r.workspace === workspaceId))))
     if (featureId && !entries.length) throw Error('需求已失效，请刷新')
     for (const feature of entries) {
+      if (selectedPins(feature).length && !feature.developmentLocation && !feature.workspaceIds.includes(workspaceId))
+        throw Error('请在所选工作区中指定派工目标')
+      await verifyWorkspacePins(feature,snapshot,[workspaceId])
       if (feature.developmentLocation) {
         const delivery = requirementDelivery(feature,snapshot)
-        if (delivery.problem || delivery.machine !== 'mac' || !delivery.ids.includes(workspaceId)) throw Error(delivery.problem || '请选择需求指定机器的工作区')
+        if (delivery.problem || delivery.plan || !delivery.ids.includes(workspaceId)) throw Error(delivery.problem || '请选择需求指定机器的工作区')
       }
       const scope = projectScope(feature,snapshot)
       if (scope.protectedScope && (scope.problem || !scope.ids.includes(workspaceId))) throw Error(scope.problem || '请选择本次范围内的本机工作区，其他项目请拆分需求')
@@ -1484,6 +1501,7 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
       workspaces,
       unassignedWorkspaces,
       localBranches,
+      projectBranches: Object.fromEntries([...scannedByProject].map(([id,branches]) => [id,branches.map(b => b.branch)])),
       projects,
       autoGroups,
       focus,
@@ -1960,7 +1978,8 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
         try {
           ;({ state: nextState, feature } = attachItemsToFeature(current, input.featureId, {
             workspaceIds,
-            branchRefs
+            branchRefs,
+            ...(input.workspacePins ? {workspacePins: input.workspacePins} : {})
           }))
         } catch (error) {
           throw workerError('invalid_params', normalizeErrorMessage(error))
@@ -2493,6 +2512,7 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
       const snapshot = feature.developmentLocation || input.projectKey ? await buildSnapshot({cachedOnly:true}) : await scopeSnapshot()
       const selected = selectedRoute(feature,snapshot,input.projectKey)
       const scope = snapshot && projectScope(feature,snapshot)
+      await verifyWorkspacePins(feature,snapshot)
       if (selected) {
         if (selected.plan) throw Error('请选择 Windows 交接预览')
         feature = localFeature(feature,selected.ids)
@@ -2511,7 +2531,7 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
         execOrcaCli: activeOrcaCliExec
       })
       const initialBuilt = buildCrossRepoPrompt(summary, {
-        userPrompt: selected || scope?.protectedScope ? localInstruction : undefined,
+        userPrompt: selected?.machine === 'windows' ? windowsLocalInstruction : selected || scope?.protectedScope ? localInstruction : undefined,
         includeGit,
         includeConversations
       })
@@ -2562,10 +2582,12 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
       const snapshotForScope = feature.developmentLocation || input.projectKey ? await buildSnapshot({cachedOnly:true}) : await scopeSnapshot()
       const selected = selectedRoute(feature,snapshotForScope,input.projectKey)
       const scope = snapshotForScope && projectScope(feature,snapshotForScope)
+      const withPins = feature
+      if (!input.hostId) await verifyWorkspacePins(withPins,snapshotForScope)
       if (selected) {
         if (feature.crossAgent || (feature.windowsBranches && bindingsLocked)) throw Error('请先检查并解除原会话绑定')
         const remote = selected.plan
-        if (!isBot || !input.botId || botName !== (remote ? 'PM-win' : 'PM-mac') ||
+        if (!isBot || !input.botId || botName !== (selected.machine === 'windows' ? 'PM-win' : 'PM-mac') ||
             (remote ? input.hostId !== remote.host || input.scopePreview !== JSON.stringify(remote) || input.targetWorkspaceId :
               input.hostId || (input.targetWorkspaceId && !selected.ids.includes(input.targetWorkspaceId)))) throw Error('目标机器或 PM 与项目位置不符，请重新预览')
         if (!remote) feature = localFeature(feature,selected.ids)
@@ -2606,6 +2628,8 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
             const fresh = selected ? await buildSnapshot({cachedOnly:true}) : await scopeSnapshot()
             const guarded = fresh && projectScope(entry,fresh).protectedScope
             const plan = selected ? selectedRoute(entry,fresh,selected.tab.key)?.plan : guarded && fresh ? remotePlan(entry,fresh) : null
+            if ((selectedPins(entry).length || entry.windowsWorkspacePins?.length) && !plan)
+              throw Error('所选分支需要关联明确的 Windows 工作区，请保存 Windows 开发位置并重新预览')
             if ((guarded || input.scopePreview) && (!plan || plan.host !== hostId || input.scopePreview !== JSON.stringify(plan))) throw Error('项目范围已变化，请重新预览或拆分需求')
             const subject = plan?.subject || entry.name
             const caller = await callerHash(callerEnv)
@@ -2634,12 +2658,16 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
 
       const includeGit = input.includeGit ?? true
       const includeConversations = input.includeConversations ?? true
-      const userPrompt = [(selected || scope?.protectedScope) && localInstruction,input.userPrompt?.trim()].filter(Boolean).join("\n") || undefined
+      const userPrompt = [selected?.machine === 'windows' ? windowsLocalInstruction : (selected || scope?.protectedScope) && localInstruction,input.userPrompt?.trim()].filter(Boolean).join("\n") || undefined
 
       const { targets, checkedOutTargets, fallbackTargets, wsById } =
         await resolveFeatureContextTargets(feature,selected || scope?.protectedScope ? snapshotForScope : null)
 
       const requestedTargetId = input.targetWorkspaceId?.trim() || null
+      if (selectedPins(withPins).length && requestedTargetId &&
+          !checkedOutTargets.some(target => target.workspaceId === requestedTargetId)) {
+        throw Error('请在所选工作区中指定派工目标')
+      }
       const targetWorkspaceId =
         requestedTargetId ??
         checkedOutTargets[0]?.workspaceId ??
@@ -2676,6 +2704,7 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
         if (!botName) throw workerError('invalid_params', '请选择 Bot')
         if (!contextFilePath) throw workerError('action_failed', '无法写入 Bot 上下文文件')
         const launchedAt = Date.now()
+        await verifyWorkspacePins(withPins)
         await botCommand([
           'orchestration', 'send', '--from', 'FH', '--to', `bot:${input.botId || botName}`,
           '--chat', 'new', '--type', 'handoff', '--subject', feature.name, '--body-file', contextFilePath
@@ -2716,6 +2745,7 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
         maxInlineChars
       })
 
+      await verifyWorkspacePins(withPins)
       const launched = await launchAgentWithSurface(
         {
           workspaceId: targetWorkspaceId,
@@ -2872,9 +2902,9 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
       const selected = selectedRoute(feature,snapshotForFocus,crossAgent.projectKey)
       if (feature.developmentLocation && selected?.tab.key !== crossAgent.projectKey) throw Error('开发位置已变化，请解除旧会话绑定')
       if (selected && (selected.plan ? crossAgent.hostId !== selected.plan.host || !await scopeMatches(crossAgent, selected.plan) :
-        crossAgent.hostId || !selected.ids.includes(crossAgent.workspaceId) || crossAgent.botName !== 'PM-mac')) throw Error('项目位置已变化，请解绑后重新预览')
+        crossAgent.hostId || !selected.ids.includes(crossAgent.workspaceId) || crossAgent.botName !== (selected.machine === 'windows' ? 'PM-win' : 'PM-mac'))) throw Error('项目位置已变化，请解绑后重新预览')
       if (selected && !selected.plan) {
-        const bots = (await listBots()).filter(b => !b.hostId && !b.paused && b.id === crossAgent.botId && b.name === 'PM-mac')
+        const bots = (await listBots()).filter(b => !b.hostId && !b.paused && b.id === crossAgent.botId && b.name === crossAgent.botName)
         if (bots.length !== 1) throw Error('原本机 PM 不可用，请检查绑定')
       }
       if (!selected && snapshotForFocus && projectScope(feature,snapshotForFocus).protectedScope) {

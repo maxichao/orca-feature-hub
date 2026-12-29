@@ -47,7 +47,7 @@ $file = Join-Path $env:APPDATA 'Orca/plugins-data/local.feature-hub/storage.json
 $state = (Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json).featureHubState
 if ($state.version -ne 1 -or $state.features -isnot [array]) { throw 'schema' }
 $cards = @(foreach ($f in $state.features) {
-  [ordered]@{id=$f.id;name=$f.name;status=$f.status;notes=$f.notes;workspaceIds=$f.workspaceIds;branchRefs=@($f.branchRefs | Select-Object projectId,branch)}
+  [ordered]@{id=$f.id;name=$f.name;status=$f.status;notes=$f.notes;workspaceIds=$f.workspaceIds;branchRefs=@($f.branchRefs | Select-Object projectId,branch);workspacePins=@($f.workspacePins | Where-Object { $_ -and $f.workspaceIds -contains $_.workspaceId } | Select-Object workspaceId,projectId,branch)}
 })
 ConvertTo-Json -InputObject $cards -Depth 5 -Compress
 `
@@ -96,7 +96,10 @@ export async function collectWindows(command: Command, source: WindowsSource, pr
     const cards = unique(rows(cardData).map(r => {
       if (!['in-progress','testing','merging','archived'].includes(r.status) || !Array.isArray(r.workspaceIds) || typeof r.notes !== 'string') throw Error('需求字段不完整')
       return { id: required(r.id), name: required(r.name), status: r.status, notes: r.notes,
-        workspaceIds: r.workspaceIds.map(required), branchRefs: rows(r.branchRefs).map(b => ({projectId: required(b.projectId), branch: required(b.branch)})) }
+        workspaceIds: r.workspaceIds.map(required), branchRefs: rows(r.branchRefs).map(b => ({projectId: required(b.projectId), branch: required(b.branch)})),
+        ...(Array.isArray(r.workspacePins) && r.workspacePins.length ? {workspacePins:rows(r.workspacePins).map(p => ({
+          workspaceId:required(p.workspaceId),projectId:required(p.projectId),branch:required(p.branch)
+        }))} : {}) }
     }))
     Object.assign(next, {cards, cardsAt: now})
   } catch { failed.push('SSH 需求卡') }

@@ -1,5 +1,6 @@
 import { requirementDelivery, featureProjects, projectDelivery, local, projectScope, remotePlan } from './mac-policy'
 import { mirrorFeatures, remoteBody, selectedLines, type RemoteSelection } from './windows-model'
+import { pickerProjects, selectedPins, workspacePinProblem, type WorkspacePin } from './workspace-picker'
 // Components sidebar panel for 跨项目需求管家 (local.feature-hub).
 import {
   atom,
@@ -135,6 +136,8 @@ const formShowAllProjectsAtom = atom<boolean>('form.showAllProjects', false)
 
 const formAttachSearchAtom = atom<string>('form.attachSearch', '')
 const formSelectedWorkspacesAtom = atom<string[]>('form.selectedWorkspaces', [])
+const formWorkspacePins = atom<WorkspacePin[]>('form.workspacePins', [])
+const formWorkspaceGroups = atom<Record<string, boolean>>('form.workspaceGroups', {})
 const formSelectedBranchRefsAtom = atom<string[]>('form.selectedBranchRefs', [])
 
 const formAgentAtom = atom<string>('form.agent', 'antigravity', { persist: 'plugin' })
@@ -275,6 +278,8 @@ function resetForms(): void {
   set(formShowAllProjectsAtom, false)
   set(formAttachSearchAtom, '')
   set(formSelectedWorkspacesAtom, [])
+  set(formWorkspacePins, [])
+  set(formWorkspaceGroups, {})
   set(formSelectedBranchRefsAtom, [])
   set(formPromptAtom, '')
   set(formMrLabelAtom, '')
@@ -354,6 +359,8 @@ function openEditFeatureView(feature: FeatureGroup): void {
   set(formStatusAtom, feature.status)
   set(formNotesAtom, feature.notes)
   set(formWindowsRefs, feature.remoteRefs || [])
+  set(formSelectedWorkspacesAtom, feature.workspaceIds)
+  set(formWorkspacePins, selectedPins(feature))
   set(feedbackAtom, null)
   set(activeViewAtom, { kind: 'edit-feature', featureId: feature.id })
 }
@@ -743,7 +750,7 @@ async function handleCreateFeatureSubmit(): Promise<void> {
 
   set(creatingAtom, true)
   try {
-    const created = await plugin.request('feature.create', { name, status, notes, developmentLocation, ...(branchRefs.length ? {branchRefs} : {}), ...(read(formMappings).length ? {locationMappings:read(formMappings)} : {}), ...(workspaceIds.length ? {workspaceIds} : {}), ...(read(formWindowsRefs).length ? {remoteRefs: read(formWindowsRefs)} : {}) })
+    const created = await plugin.request('feature.create', { name, status, notes, developmentLocation, ...(branchRefs.length ? {branchRefs} : {}), ...(read(formMappings).length ? {locationMappings:read(formMappings)} : {}), ...(workspaceIds.length ? {workspaceIds, workspacePins: draftPins()} : {}), ...(read(formWindowsRefs).length ? {remoteRefs: read(formWindowsRefs)} : {}) })
     acceptSnapshot(created.snapshot)
     closeActiveView()
     set(searchAtom, '')
@@ -782,7 +789,8 @@ async function handleEditFeatureSubmit(featureId: string): Promise<void> {
   const locationPatch = {...(location ? {developmentLocation:location} : {}), ...(read(formMappings).length ? {locationMappings:read(formMappings)} : {})}
   const res = await runAction(() =>
     plugin.request('feature.update', synced ? {id:featureId,installation:mirror!.installationId,...locationPatch} :
-      {id:featureId,name,status,notes,...locationPatch,...(read(formWindowsRefs).length || snapshot?.features.find(f => f.id === featureId)?.remoteRefs ? {remoteRefs:read(formWindowsRefs)} : {})})
+      {id:featureId,name,status,notes,...locationPatch,workspaceIds:read(formSelectedWorkspacesAtom),workspacePins:draftPins(),
+        ...(read(formWindowsRefs).length || snapshot?.features.find(f => f.id === featureId)?.remoteRefs ? {remoteRefs:read(formWindowsRefs)} : {})})
   )
   if (res) {
     set(snapshotAtom, res.snapshot)
@@ -829,7 +837,7 @@ async function handleAttachWorkspacesSubmit(featureId: string): Promise<void> {
   const res = await runAction(() =>
     plugin.request('feature.attachWorkspaces', {
       featureId,
-      ...(workspaceIds.length > 0 ? { workspaceIds } : {}),
+      ...(workspaceIds.length > 0 ? { workspaceIds, workspacePins: draftPins() } : {}),
       ...(branchRefs.length > 0 ? { branchRefs } : {})
     })
   )
@@ -1061,12 +1069,12 @@ async function handleApplyAutoGroup(
 
 const expandedLists = atom<Record<string, boolean>>('hub.expandedWorkspaceLists', {})
 
-function listGroup(identity: string[], title: string, count: number, content: () => ReturnType<typeof jsx>) {
+function listGroup(identity: string[], title: string, count: number, content: () => ReturnType<typeof jsx>, initiallyOpen = false) {
   const key = JSON.stringify(identity)
-  const collapsed = !read(expandedLists)[key]
+  const collapsed = !(read(expandedLists)[key] ?? initiallyOpen)
   return <Stack gap="xs">
     <Row wrap><Button size="xs" variant="ghost"
-      onPress={() => update(expandedLists, previous => ({ ...previous, [key]: !previous[key] }))}>
+      onPress={() => update(expandedLists, previous => ({ ...previous, [key]: collapsed }))}>
       {(collapsed ? '▸ ' : '▾ ') + title + '（' + count + '）'}
     </Button></Row>
     {collapsed ? null : content()}
@@ -1203,7 +1211,8 @@ function renderMappingRepairs(s: DashboardSnapshot, source?: FeatureGroup) {
   if (!machine) return null
   const draft: FeatureGroup = {
     id:'draft',name:'',status:'in-progress',notes:'',mrLinks:[],createdAt:0,updatedAt:0,
-    workspaceIds:read(formSelectedWorkspacesAtom),branchRefs:selectedBranches(),...source,remoteRefs:read(formWindowsRefs),
+    workspaceIds:[],branchRefs:selectedBranches(),...source,remoteRefs:read(formWindowsRefs),
+    ...(source && source.windowsBranches ? {} : {workspaceIds:read(formSelectedWorkspacesAtom),workspacePins:draftPins()}),
     developmentLocation:machine,locationMappings:read(formMappings)
   }
   return <Stack gap="xs">{featureProjects(draft,s).map(t => {
@@ -1230,19 +1239,75 @@ function renderMappingRepairs(s: DashboardSnapshot, source?: FeatureGroup) {
 function selectedBranches() {
   return read(formSelectedBranchRefsAtom).map(parseBranchKey).filter((r): r is FeatureBranchRef => r !== null)
 }
-function renderCreateWorkspaces(s:DashboardSnapshot,busy:boolean) {
-  const selected = read(formSelectedWorkspacesAtom)
-  const options = Object.values(s.workspaces).filter(w => w.kind === 'worktree' && local(w.hostId))
-  const branches = s.localBranches.filter(b => !b.checkedOut && local(b.hostId))
-  return listGroup(['create','workspaces'],'本机项目和工作区',options.length + branches.length,() => <Stack gap="xs">
-    {options.map(w => <Checkbox key={w.id} label={[w.projectName,w.branch || w.name].join(' · ')} description={w.path}
-      disabled={busy} checked={selected.includes(w.id)} onChange={checked => toggleWorkspaceSelection(w.id,checked)} />)}
-    {branches.map(b => {
-      const key = branchKey(b.projectId,b.branch)
-      return <Checkbox key={key} label={b.projectName + ' · ' + b.branch} description="本地分支 · 未检出" disabled={busy}
-        checked={read(formSelectedBranchRefsAtom).includes(key)} onChange={checked => toggleBranchRefSelection(key,checked)} />
-    })}
-  </Stack>)
+function draftPins() {
+  return selectedPins({workspaceIds:read(formSelectedWorkspacesAtom),workspacePins:read(formWorkspacePins)})
+}
+
+function renderCreateWorkspaces(s: DashboardSnapshot, busy: boolean, scope = 'create', excluded?: Set<string>) {
+  const query = read(formAttachSearchAtom)
+  const selected = new Set(read(formSelectedWorkspacesAtom))
+  const pins = read(formWorkspacePins)
+  const all = pickerProjects(s, '', excluded)
+  const matches = pickerProjects(s, query, excluded)
+  const availableIds = new Set(all.flatMap(p => p.workspaces.map(w => w.id)))
+  const unavailable = [...selected].filter(id => !availableIds.has(id) && (!s.workspaces[id] || local(s.workspaces[id].hostId)))
+  const count = [...selected].filter(id => availableIds.has(id)).length + unavailable.length
+  const open = read(formWorkspaceGroups)
+  const setBranch = (w: WorkspaceSnapshot, branch: string) => {
+    if (w.projectId && branch) update(formWorkspacePins, prev => [
+      ...prev.filter(p => p.workspaceId !== w.id), {workspaceId:w.id,projectId:w.projectId!,path:w.path,branch}
+    ])
+  }
+  return <Box background="card" border radius="sm" padding="xs">
+    {listGroup(['local-picker',scope], '本机项目和工作区 · 已选 ' + count, all.length, () => <Stack gap="xs">
+      <Row align="center" gap="xs">
+        <Box grow minWidth={0}><Input label="搜索项目" labelHidden type="search" placeholder="搜索项目名称…" value={query}
+          disabled={busy} onChange={value => set(formAttachSearchAtom,value)} /></Box>
+        {query ? <IconButton icon="close" label="清空搜索" size="xs" disabled={busy} onPress={() => set(formAttachSearchAtom,'')} /> : null}
+      </Row>
+      <Box maxHeight={340} scroll="y" gap="xs">
+      {matches.length ? matches.map((group, index) => {
+        const chosen = group.workspaces.filter(w => selected.has(w.id)).length
+        const expanded = open[group.id] ?? (chosen > 0 || index === 0)
+        return <Box key={group.id} border radius="sm" background="muted" padding="xs" gap="xs">
+          <Row justify="between" wrap gap="xs">
+            <Button size="xs" variant="ghost" onPress={() => update(formWorkspaceGroups, prev => ({...prev,[group.id]:!expanded}))}>
+              {(expanded ? '▾ ' : '▸ ') + group.name}
+            </Button>
+            <Text size="xs" muted>{(chosen ? '已选 ' + chosen + ' · ' : '') + group.workspaces.length + ' 个工作区'}</Text>
+          </Row>
+          {expanded ? group.workspaces.map(w => {
+            const pin = pins.find(p => p.workspaceId === w.id)
+            const value = pin?.branch || w.branch || ''
+            const names = new Set([w.branch, ...(s.projectBranches?.[group.id] || []), value].filter((b): b is string => !!b))
+            const problem = pin && selected.has(w.id) ? workspacePinProblem(pin,w) : ''
+            return <Box key={w.id} background={selected.has(w.id) ? 'accent' : 'card'} border radius="sm" padding="xs" gap="xs">
+              <Checkbox label={w.name} description={w.path} disabled={busy || (!value && !selected.has(w.id))}
+                checked={selected.has(w.id)} onChange={checked => {
+                  if (checked && !pin) setBranch(w,value)
+                  toggleWorkspaceSelection(w.id,checked)
+                }} />
+              <Select label={group.name + ' · ' + w.name + ' · 分支'} value={value} disabled={busy || !names.size}
+                options={[...(!value ? [{value:'',label:'当前未检出分支',disabled:true}] : []),
+                  ...[...names].map(b => ({value:b,label:b + (b === w.branch ? '（当前）' : '')}))]} onChange={branch => setBranch(w,branch)} />
+              {problem ? <Text size="xs" tone="warning">{problem}</Text> : null}
+            </Box>
+          }) : null}
+        </Box>
+      }) : <EmptyState title={all.length ? '没有匹配的项目' : '没有本机 Git 工作区'} description={all.length ? '试试项目名称的一部分。' : '请先在 Orca 中添加仓库或创建工作区。'} />}
+      </Box>
+      {unavailable.map(id => <Checkbox key={id} checked disabled={busy}
+        label={pins.find(p => p.workspaceId === id)?.path || id} description="原关联工作区已离线"
+        onChange={checked => toggleWorkspaceSelection(id,checked)} />)}
+      <Row justify="between" wrap gap="xs">
+        <Text size="xs" muted>{'匹配 ' + matches.length + ' 个项目 · ' + matches.reduce((n,p) => n + p.workspaces.length,0) + ' 个工作区'}</Text>
+        <Button size="xs" variant="ghost" tone="accent" disabled={busy || !count} onPress={() => {
+          set(formSelectedWorkspacesAtom,[...selected].filter(id => !availableIds.has(id) && !unavailable.includes(id)))
+          set(formWorkspacePins,[])
+        }}>清空选择</Button>
+      </Row>
+    </Stack>,true)}
+  </Box>
 }
 function targetWindows(id: string) {
   const snapshot = read(snapshotAtom)
@@ -1542,6 +1607,7 @@ function renderCardInlineView(
           disabled={busy}
           onChange={(v) => set(formNotesAtom, v)}
         />
+        {renderCreateWorkspaces(snapshot,busy,feature.id)}
         {renderWindowsPicker(snapshot,busy,feature.id)}
         {renderMappingRepairs(snapshot,feature)}
         <Row justify="end" gap="xs" wrap>
@@ -1607,114 +1673,26 @@ function renderCardInlineView(
   }
 
   if (view.kind === 'attach-workspace') {
-    const attachedWsSet = new Set(feature.workspaceIds)
-    const attachedBranchSet = new Set(
-      (feature.branchRefs ?? []).map((ref) => branchKey(ref.projectId, ref.branch))
-    )
-    const query = read(formAttachSearchAtom).trim().toLowerCase()
-    const selectedWorkspaces = read(formSelectedWorkspacesAtom)
-    const selectedWsSet = new Set(selectedWorkspaces)
-    const selectedBranches = read(formSelectedBranchRefsAtom)
-    const selectedBranchSet = new Set(selectedBranches)
-
-    const wsCandidates = Object.values(snapshot.workspaces)
-      .filter((ws) => ws.kind === 'worktree' && !attachedWsSet.has(ws.id))
-      .filter((ws) => {
-        if (!query) return true
-        return (
-          ws.projectName.toLowerCase().includes(query) ||
-          (ws.branch ?? '').toLowerCase().includes(query) ||
-          ws.name.toLowerCase().includes(query)
-        )
-      })
-      .sort((a, b) => a.projectName.localeCompare(b.projectName))
-      .slice(0, 25)
-
-    const branchCandidates = (snapshot.localBranches ?? [])
-      .filter((lb) => !lb.checkedOut && !attachedBranchSet.has(branchKey(lb.projectId, lb.branch)))
-      .filter((lb) => {
-        if (!query) return true
-        return (
-          lb.projectName.toLowerCase().includes(query) ||
-          lb.branch.toLowerCase().includes(query)
-        )
-      })
-      .slice(0, 25)
-
-    const totalSelected = selectedWorkspaces.length + selectedBranches.length
-
+    const totalSelected = read(formSelectedWorkspacesAtom).length + selectedBranches().length
+    const branchCandidates = snapshot.localBranches.filter(b => !b.checkedOut && local(b.hostId) &&
+      !feature.branchRefs.some(ref => ref.projectId === b.projectId && ref.branch === b.branch))
     return (
       <Box border="accent" radius="sm" padding="xs" gap="xs" background="muted">
         <Row justify="between" align="center" gap="xs" wrap>
-          <Text size="xs" weight="semibold">
-            关联仓 / 分支 · {feature.name}
-          </Text>
-          <Button size="xs" variant="ghost" icon="close" onPress={closeActiveView}>
-            取消
-          </Button>
+          <Text size="xs" weight="semibold">关联仓 / 分支 · {feature.name}</Text>
+          <Button size="xs" variant="ghost" icon="close" onPress={closeActiveView}>取消</Button>
         </Row>
-        <Input
-          label="筛选工作区或本地分支"
-          labelHidden
-          type="search"
-          placeholder="输入仓库名或分支名筛选..."
-          value={read(formAttachSearchAtom)}
-          disabled={busy}
-          onChange={(v) => set(formAttachSearchAtom, v)}
-        />
-        {wsCandidates.length === 0 && branchCandidates.length === 0 ? (
-          <Text size="xs" muted>
-            没有可关联的 Worktree 工作区或未检出本地分支
-          </Text>
-        ) : (
-          <Stack gap="xs">
-            {wsCandidates.length > 0 ? (
-              listGroup(['attach',feature.id,'worktrees'], '已检出 Worktree', wsCandidates.length, () => (
-                <Box border radius="sm" padding="xs" gap="xs" maxHeight={150} scroll="y" background="card">
-                  {wsCandidates.map((ws) => (
-                    <Checkbox
-                      key={ws.id}
-                      label={`${ws.projectName} · ${ws.branch || ws.name}`}
-                      checked={selectedWsSet.has(ws.id)}
-                      disabled={busy}
-                      onChange={(checked) => toggleWorkspaceSelection(ws.id, checked)}
-                    />
-                  ))}
-                </Box>
-              ))
-            ) : null}
-            {branchCandidates.length > 0 ? (
-              listGroup(['attach',feature.id,'branches'], '未检出本地分支', branchCandidates.length, () => (
-                <Box border radius="sm" padding="xs" gap="xs" maxHeight={150} scroll="y" background="card">
-                  {branchCandidates.map((lb) => {
-                    const key = branchKey(lb.projectId, lb.branch)
-                    return (
-                      <Checkbox
-                        key={key}
-                        label={`${lb.projectName} · ${lb.branch}`}
-                        description="本地分支 · 未检出"
-                        checked={selectedBranchSet.has(key)}
-                        disabled={busy}
-                        onChange={(checked) => toggleBranchRefSelection(key, checked)}
-                      />
-                    )
-                  })}
-                </Box>
-              ))
-            ) : null}
-          </Stack>
-        )}
+        {renderCreateWorkspaces(snapshot,busy,'attach:' + feature.id,new Set(feature.workspaceIds))}
+        {branchCandidates.length ? listGroup(['attach',feature.id,'refs'],'未检出本地分支',branchCandidates.length,() => <Stack gap="xs">
+          {branchCandidates.map(b => {
+            const key = branchKey(b.projectId,b.branch)
+            return <Checkbox key={key} label={b.projectName + ' · ' + b.branch} disabled={busy}
+              checked={read(formSelectedBranchRefsAtom).includes(key)} onChange={checked => toggleBranchRefSelection(key,checked)} />
+          })}
+        </Stack>) : null}
         <Row justify="end" gap="xs" wrap>
-          <Button size="xs" variant="ghost" disabled={busy} onPress={closeActiveView}>
-            取消
-          </Button>
-          <Button
-            size="xs"
-            tone="accent"
-            icon="check"
-            disabled={busy}
-            onPress={() => handleAttachWorkspacesSubmit(view.featureId)}
-          >
+          <Button size="xs" tone="accent" icon="check" disabled={busy || !totalSelected}
+            onPress={() => handleAttachWorkspacesSubmit(view.featureId)}>
             {`确认关联（${totalSelected}）`}
           </Button>
         </Row>
@@ -2022,7 +2000,9 @@ async function loadBots(featureId: string): Promise<void> {
   const scope = scopeFor(featureId)
   const tab = deliveryFor(featureId)
   const delivery = tab
-  const candidates = (await plugin.request('bot.list').catch(() => [])).filter(b => !b.paused && (tab ? !delivery?.problem && (tab.machine === 'mac' ? !b.hostId && b.name === 'PM-mac' : !!delivery?.plan && b.hostId === delivery.plan.host && b.name === 'PM-win' && b.hostInstallationId === delivery.plan.installation) : scope?.protectedScope ? (!b.hostId || (b.hostId === hostId && scope.remote.length > 0 && !scope.uncertain)) : (!hostId || b.hostId === hostId)))
+  const candidates = (await plugin.request('bot.list').catch(() => [])).filter(b => !b.paused && (tab ? !delivery?.problem && (delivery?.plan
+    ? b.hostId === delivery.plan.host && b.name === 'PM-win' && b.hostInstallationId === delivery.plan.installation
+    : !b.hostId && b.name === (tab.machine === 'windows' ? 'PM-win' : 'PM-mac')) : scope?.protectedScope ? (!b.hostId || (b.hostId === hostId && scope.remote.length > 0 && !scope.uncertain)) : (!hostId || b.hostId === hostId)))
   const bots = tab && candidates.length !== 1 ? [] : candidates
   if (seq !== botRequestSeq || read(crossAgentDrawerFeatureIdAtom) !== featureId) return
   set(botsAtom, bots)

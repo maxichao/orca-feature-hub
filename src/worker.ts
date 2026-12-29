@@ -3100,9 +3100,11 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
           engine.containment(located, 'release'),
           engine.containment(located, 'master')
         ])
-        const state = release === 'unknown' || master === 'unknown' ? 'unknown' as const : 'ready' as const
-        const detail = state === 'ready' ? '已核实当前分支、干净工作区及远端 release/master' : '远端 release 或 master 无法核实'
-        return {key: candidate.key, commit: result.commit, summary: result.summary, state, detail, release, master}
+        const proof = master === 'merged' ? await engine.production(located).catch(() => null) : null
+        const verifiedMaster = master === 'merged' && !proof ? 'unknown' as const : master
+        const state = verifiedMaster === 'unknown' ? 'unknown' as const : 'ready' as const
+        const detail = state === 'ready' ? release === 'unknown' ? '已核实当前分支、干净工作区及远端 master；release 状态未知' : '已核实当前分支、干净工作区及远端 release/master' : '远端 master 无法核实'
+        return {key: candidate.key, commit: result.commit, targetCommit: proof?.targetCommit, summary: result.summary, state, detail, release, master: verifiedMaster}
       } catch { return {key: candidate.key, state: 'unknown', detail: 'Git 只读扫描失败', release: 'unknown', master: 'unknown'} }
     },
     async locate(id, project) {

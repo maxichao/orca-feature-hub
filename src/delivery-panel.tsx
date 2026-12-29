@@ -73,9 +73,9 @@ export function renderDelivery(feature: Pick<FeatureGroup, 'id' | 'status'>, dis
   const view = read(viewAtom)
   const failure = read(errorAtom)
   const card = view?.card
-  const text = (label: string, action: 'refresh' | 'dispatch' | 'suggest' | 'integrate' | 'openIntegration' | 'accept' | 'archive', off = false) =>
+  const text = (label: string, action: 'refresh' | 'dispatch' | 'suggest' | 'integrate' | 'openIntegration' | 'accept' | 'archive' | 'archiveLegacy', off = false) =>
     <Button size="xs" variant="outline" disabled={busy || off} onPress={() => void run({id, action})}>{label}</Button>
-  const archived = feature.status === 'archived' || !!card?.snapshot
+  const archived = feature.status === 'archived' || !!card?.snapshot || !!card?.legacySnapshot
   const accepted = !!card && !!acceptedFingerprint(card, Date.now())
   const passed = !!card && !!evidenceFingerprint(card, Date.now())
   const missing = card ? missingDispatch(card).length : 0
@@ -172,8 +172,14 @@ export function renderDelivery(feature: Pick<FeatureGroup, 'id' | 'status'>, dis
       </Row>
     </Stack> : null}
     {selected === '上线与归档' && card ? <Stack gap="xs">
-      {card.snapshot && !card.archivePending && feature.status !== 'archived' ? <Button size="xs" variant="outline" disabled={busy}
+      {(card.snapshot || card.legacySnapshot) && !card.archivePending && feature.status !== 'archived' ? <Button size="xs" variant="outline" disabled={busy}
         onPress={() => void run({id, action: 'reopen'}, true)}>保留历史快照并开启新交付</Button> : null}
+      {!card.version && !archived ? <Stack gap="xs">
+        <Text size="xs" muted>旧卡可直接核验并归档：逐仓重新确认绑定工作区、分支、干净状态、需求提交及远端 master 包含关系。release 状态不影响此路径，不创建验收或说明证据；未打开卡片不会触发归档。</Text>
+        {view.takeover?.map(row => <Text key={row.key} size="xs" muted>{`${view.candidates.find(candidate => candidate.key === row.key)?.name ?? row.key} · ${row.state === 'ready' ? row.commit?.slice(0, 8) : row.detail} · master ${row.master === 'merged' ? '已包含' : row.master === 'unmerged' ? '未包含' : '未知'}`}</Text>)}
+        {text('重新核验全部 master 并归档', 'archiveLegacy', !view.takeover || view.takeover.length !== view.candidates.length || !view.candidates.length ||
+          view.takeover.some(row => row.state !== 'ready' || !row.commit || !row.targetCommit || row.master !== 'merged'))}
+      </Stack> : null}
       <Checkbox label="本需求验收后自动合入 release" checked={card.autoRelease} disabled={busy || archived || !card.version}
         onChange={autoRelease => void run({id, action: 'policy', autoRelease, autoArchive: card.autoArchive})} />
       <Checkbox label="核实全部 master 后自动归档" checked={card.autoArchive} disabled={busy || archived || !card.version}
@@ -191,7 +197,7 @@ export function renderDelivery(feature: Pick<FeatureGroup, 'id' | 'status'>, dis
         }}>{`确认并推送 ${view.plan.target}`}</Button>
       </Box> : null}
       {card.results?.rows.map(row => <Text key={row.key} size="xs">{(card.projects.find(p => p.key === row.key)?.name ?? '') + ' · ' + row.detail}</Text>)}
-      {(card.snapshot?.proof ?? view?.production)?.map(row => <Text key={row.key} size="xs">{`master 已包含 ${row.commit} · 远端 ${row.targetCommit}`}</Text>)}
+      {(card.snapshot?.proof ?? card.legacySnapshot?.proof ?? view?.production)?.map(row => <Text key={row.key} size="xs">{`master 已包含 ${row.commit} · 远端 ${row.targetCommit}`}</Text>)}
       <Row gap="xs" wrap>{text('核对远端 master', 'refresh', archived || !accepted)}{text('保存上线快照并归档', 'archive', archived || !accepted || view?.production?.length !== card.projects.length)}</Row>
     </Stack> : null}
   </Box>

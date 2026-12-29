@@ -23,7 +23,7 @@ type Adapter = {
   send(message: DeliveryMessage, body: string): Promise<Pick<DeliveryMessage, 'state' | 'requestId'>>
   report(message: DeliveryMessage): Promise<{chat: string; raw: unknown} | null>
   open(message: DeliveryMessage): Promise<void>
-  archive(id: string, projects: DeliveryProject[]): Promise<void>
+  archive(id: string, projects: DeliveryCandidate[]): Promise<void>
   git?: ReturnType<typeof deliveryGit>
   now?: () => number
 }
@@ -32,11 +32,18 @@ type Preview = { id: string; token: string; target: MergeTarget; rows: MergePlan
 const previewLifetime = 3 * 60 * 1000
 const empty = (): DeliveryCard => ({version: 0, projects: [], autoArchive: true, autoRelease: false, dispatch: {}, evidence: {}})
 
-export function scopeMatches(context: CardContext, projects: DeliveryProject[]) {
+export function scopeMatches(context: CardContext, projects: Array<DeliveryProject | DeliveryCandidate>) {
   if (!context.complete || !projects.length) return false
   const expected = new Set(context.candidates.map(p => p.projectId))
-  return expected.size === projects.length && projects.every(({task: _task, acceptance: _acceptance, revision: _revision, ...scope}) =>
-    context.candidates.some(candidate => isDeepStrictEqual(candidate, scope)))
+  return expected.size === projects.length && projects.every(project => {
+    const {task: _task, acceptance: _acceptance, revision: _revision, ...scope} = project as DeliveryProject
+    return context.candidates.some(candidate => isDeepStrictEqual(candidate, scope))
+  })
+}
+
+function candidateScope(project: DeliveryProject): DeliveryCandidate {
+  const {task: _task, acceptance: _acceptance, revision: _revision, ...candidate} = project
+  return candidate
 }
 
 function reportPrompt(kind: string, data: object, token: string, instructions: string) {
@@ -163,8 +170,37 @@ export function deliveryBoard(adapter: Adapter) {
     card.archivePending = true
     // Store the immutable evidence before changing the old feature-state record.
     await save()
-    try { await adapter.archive(id, card.projects) }
+    try { await adapter.archive(id, card.projects.map(candidateScope)) }
     catch (error) { delete card.snapshot; delete card.archivePending; await save(); throw error }
+    delete card.archivePending
+    await save()
+  }
+
+  async function archiveLegacy(id: string, card: DeliveryCard, save: () => Promise<void>) {
+    if (card.version || card.projects.length || card.snapshot || card.legacySnapshot) throw Error('仅可归档尚未启用交付范围的旧卡')
+    const context = await adapter.context(id)
+    if (!context || context.archived || !context.complete || !scopeMatches(context, context.candidates)) {
+      throw Error('关联范围不完整或已变化，不能归档')
+    }
+    if (!context.candidates.length || context.candidates.length > 32) throw Error('旧卡没有可核验的完整仓库范围')
+    // Re-scan on every click; the panel's earlier preview is display-only.
+    const scans = await scan(id, context)
+    const byKey = new Map(scans.map(row => [row.key, row]))
+    if (scans.length !== context.candidates.length || context.candidates.some(candidate => {
+      const row = byKey.get(candidate.key)
+      return !row || row.state !== 'ready' || !row.commit || !shaPattern.test(row.commit) || !row.targetCommit || !shaPattern.test(row.targetCommit) || row.master !== 'merged'
+    })) {
+      throw Error('逐仓核验未通过：所有关联工作区、分支和提交必须明确，且每个远端 master 都已包含对应提交')
+    }
+    const proof = context.candidates.map(candidate => {
+      const row = byKey.get(candidate.key)!
+      return {key: candidate.key, commit: row.commit!, targetCommit: row.targetCommit!, checkedAt: now()}
+    })
+    card.legacySnapshot = {at: now(), projects: context.candidates, proof}
+    card.archivePending = true
+    await save()
+    try { await adapter.archive(id, context.candidates) }
+    catch (error) { delete card.legacySnapshot; delete card.archivePending; await save(); throw error }
     delete card.archivePending
     await save()
   }
@@ -198,15 +234,15 @@ export function deliveryBoard(adapter: Adapter) {
       }
       return view
     }
-    if (input.action === 'reopen' && !context.archived && card.snapshot && !card.archivePending) {
-      const key = `history:${input.id}:${card.snapshot.at}`
+    if (input.action === 'reopen' && !context.archived && (card.snapshot || card.legacySnapshot) && !card.archivePending) {
+      const key = `history:${input.id}:${card.snapshot?.at ?? card.legacySnapshot?.at}`
       cards[key] = card
       card = {...empty(), version: old?.version ?? 0}
       previews.delete(input.id)
       await save()
       return {...view, card}
     }
-    if (context.archived || card.snapshot) throw Error('已归档交付不能修改')
+    if (context.archived || card.snapshot || card.legacySnapshot) throw Error('已归档交付不能修改')
     const liveScope = () => { if (!scopeMatches(context, card.projects)) throw Error('关联仓库或分支已变化，请保存完整交付范围') }
     async function messageFor(machine: 'mac' | 'windows', hostId?: string, installationId?: string) {
       return { ...await adapter.bot(machine, hostId, installationId), token: randomUUID(), startedAt: now(), state: 'pending' as const }
@@ -214,6 +250,8 @@ export function deliveryBoard(adapter: Adapter) {
     const routing = context.routingMachine ?? context.candidates[0]?.machine
     if (input.action === 'scan') {
       view.takeover = await scan(input.id, context)
+    } else if (input.action === 'archiveLegacy') {
+      await archiveLegacy(input.id, card, save)
     } else if (input.action === 'takeover') {
       if (old?.version || old?.takeover) return {...view, card}
       if (input.confirmation !== '接管') throw Error('请明确输入“接管”确认已有需求范围')
@@ -358,9 +396,24 @@ export function deliveryBoard(adapter: Adapter) {
           if (card.archivePending) {
             const context = await adapter.context(id)
             if (!context?.archived) {
-              delete card.snapshot
-              const proof = await production(id, card)
-              if (proof.length === card.projects.length && proof.length) await archive(id, card, proof, save)
+              if (card.legacySnapshot) {
+                const scans = await scan(id, context ?? {name: '', notes: '', archived: false, complete: false, candidates: []})
+                const byKey = new Map(scans.map(row => [row.key, row]))
+                const candidates = card.legacySnapshot.projects
+                if (context && scopeMatches(context, candidates) && candidates.every(candidate => {
+                  const row = byKey.get(candidate.key)
+                  const saved = card.legacySnapshot?.proof.find(item => item.key === candidate.key)
+                  return row?.state === 'ready' && row.commit === saved?.commit && row.targetCommit === saved?.targetCommit && row.master === 'merged'
+                })) {
+                  await adapter.archive(id, candidates)
+                } else {
+                  delete card.legacySnapshot
+                }
+              } else {
+                delete card.snapshot
+                const proof = await production(id, card)
+                if (proof.length === card.projects.length && proof.length) await archive(id, card, proof, save)
+              }
             }
             delete card.archivePending
             await save()

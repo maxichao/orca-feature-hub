@@ -1105,6 +1105,87 @@ describe('worker integration', () => {
     }
   })
 
+  test('legacy empty-notes card archives through the real panel and worker only after isolated remote masters include both commits', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'feature-hub-legacy-archive-'))
+    let view: Awaited<ReturnType<typeof mount>> | undefined
+    let worker: Awaited<ReturnType<typeof mountWorker>> | undefined
+    try {
+      const projects: MockProject[] = []
+      const workspaces: MockWorkspace[] = []
+      const masterTips: string[] = []
+      for (const key of ['orders', 'payments']) {
+        const remote = join(tempRoot, key + '.git')
+        const path = join(tempRoot, key)
+        execFileSync('git', ['init', '--bare', remote], {windowsHide: true})
+        execFileSync('git', ['init', '-b', 'master', path], {windowsHide: true})
+        runGitSync(path, ['config', 'user.name', 'Isolated Panel Test'])
+        runGitSync(path, ['config', 'user.email', 'panel-test@example.invalid'])
+        runGitSync(path, ['config', 'commit.gpgsign', 'false'])
+        runGitSync(path, ['remote', 'add', 'origin', remote])
+        writeFileSync(join(path, 'README.md'), key + ' approved base\n', 'utf8')
+        runGitSync(path, ['add', 'README.md'])
+        runGitSync(path, ['commit', '-m', 'approved base'])
+        const base = runGitSync(path, ['rev-parse', 'HEAD'])
+        runGitSync(path, ['push', 'origin', `HEAD:refs/heads/master`, `HEAD:refs/heads/release`])
+        const branch = 'feature/legacy-refund-approval'
+        runGitSync(path, ['checkout', '-b', branch])
+        writeFileSync(join(path, 'README.md'), key + ' already approved delivery\n', 'utf8')
+        runGitSync(path, ['commit', '-am', 'approved delivery commit'])
+        runGitSync(path, ['push', '-u', 'origin', branch])
+        const commit = runGitSync(path, ['rev-parse', 'HEAD'])
+        runGitSync(path, ['checkout', '-b', 'master-advance'])
+        writeFileSync(join(path, 'post-delivery.txt'), 'later approved master update\n', 'utf8')
+        runGitSync(path, ['add', 'post-delivery.txt'])
+        runGitSync(path, ['commit', '-m', 'later master commit'])
+        runGitSync(path, ['push', 'origin', `HEAD:refs/heads/master`])
+        const masterTip = runGitSync(path, ['rev-parse', 'HEAD'])
+        runGitSync(path, ['checkout', branch])
+        assert.equal(runGitSync(remote, ['merge-base', '--is-ancestor', commit, 'refs/heads/master']), '')
+        assert.equal(runGitSync(remote, ['rev-parse', 'refs/heads/release']), base)
+        masterTips.push(masterTip)
+        projects.push({id: `p-${key}`, name: key, kind: 'git', hostId: 'local', path, hidden: false})
+        workspaces.push({id: `ws-${key}`, kind: 'worktree', name: key, project: key, projectId: `p-${key}`, path, branch,
+          hostId: 'local', status: {state: 'inactive', unread: false, terminalCount: 0, lastActivityAt: null}})
+      }
+      const host = mockHost({results: {
+        'project.list': () => ({projects, truncated: false}),
+        'workspace.list': () => ({workspaces, truncated: false}),
+        'workspace.readContext': () => null,
+        'agents.list': () => ({agents: []}),
+        'statusBar.update': () => ({ok: true})
+      }})
+      worker = await mountWorker(main, {host})
+      const feature = (await worker.request('feature.create', {name: '退票改签审批优化', notes: '', workspaceIds: ['ws-orders', 'ws-payments']})).feature
+      view = await mount(relayPanel, {host})
+      await view.press({text: '交付看板'})
+      await view.press({text: '上线与归档'})
+      assert.ok(view.find({text: '重新核验全部 master 并归档'}))
+      assert.equal((await worker.request('hub.snapshot', {})).features.find(item => item.id === feature.id)?.status, 'in-progress')
+      const beforeArchive = host.data().storage.featureHubDeliveryV1 as Record<string, {legacySnapshot?: unknown; dispatch: Record<string, unknown>}>
+      assert.equal(beforeArchive[feature.id]?.legacySnapshot, undefined)
+      assert.deepEqual(beforeArchive[feature.id]?.dispatch, {})
+      const preview = await worker.request('delivery.action', {id: feature.id, action: 'scan'})
+      assert.equal(preview.takeover?.length, 2)
+      assert.ok(preview.takeover.every(row => row.state === 'ready' && row.master === 'merged' && row.release === 'unmerged'))
+      await view.press({text: '重新核验全部 master 并归档'})
+      const after = await worker.request('hub.snapshot', {})
+      assert.equal(after.features.find(item => item.id === feature.id)?.status, 'archived')
+      const stored = host.data().storage.featureHubDeliveryV1 as Record<string, {version: number; projects: unknown[]; legacySnapshot?: {projects: unknown[]; proof: {commit: string}[]}; accepted?: unknown}>
+      assert.equal(stored[feature.id].version, 0)
+      assert.equal(stored[feature.id].projects.length, 0)
+      assert.equal(stored[feature.id].accepted, undefined)
+      assert.equal(stored[feature.id].legacySnapshot?.projects.length, 2)
+      assert.equal(stored[feature.id].legacySnapshot?.proof.length, 2)
+      assert.deepEqual(stored[feature.id].legacySnapshot?.proof.map(row => row.targetCommit), masterTips)
+      await assert.rejects(worker.request('delivery.action', {id: feature.id, action: 'archiveLegacy'}), /归档交付不能修改/)
+      assert.deepEqual(worker.refusals, [])
+    } finally {
+      await view?.unmount()
+      await worker?.deactivate()
+      rmSync(tempRoot, {recursive: true, force: true})
+    }
+  })
+
   test('focus mode: includes projects from both workspaceIds and branchRefs, switches preserving snapshot, never hides folder projects', async () => {
     const projects = createFixtureProjects()
     const workspaces = createFixtureWorkspaces()

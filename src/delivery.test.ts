@@ -28,6 +28,7 @@ function fixture(initial = projects.slice(0, 2)) {
     load: async () => structuredClone(cards),
     save: async next => { cards = structuredClone(next) },
     context: async () => context,
+    inspect: async (_id, project) => ({key: project.key, commit: head.get(project.key)!, summary: 'Existing delivery commit', state: 'ready', detail: 'verified'}),
     locate: async (_id, project) => ({path: project.key}),
     bot: async machine => ({bot: 'PM-' + machine}),
     send: async message => {
@@ -146,6 +147,16 @@ test('legacy cards can be taken over idempotently from verified commits without 
   assert.equal(releasePlan.plan?.rows.length, 2)
   const second = await f.board.handle({id, action: 'takeover', confirmation: '接管', rows})
   assert.equal(second.card?.takeover?.fingerprint, first.card?.takeover?.fingerprint)
+})
+
+test('legacy card scan supplies commits and takeover needs no manual SHA or dispatch', async () => {
+  const f = fixture()
+  const scanned = await f.board.handle({id, action: 'scan'})
+  assert.equal(scanned.takeover?.every(row => row.state === 'ready' && row.commit === commit), true)
+  const adopted = await f.board.handle({id, action: 'takeover', confirmation: '接管'})
+  assert.equal(adopted.card?.projects.length, 2)
+  assert.equal((await f.board.handle({id, action: 'preview', target: 'master'})).plan?.rows.length, 2)
+  assert.equal(f.sends.length, 0)
 })
 
 test('rejects reports copied across sessions or with an unrelated latest turn', () => {

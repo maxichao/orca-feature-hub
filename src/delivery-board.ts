@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { acceptedFingerprint, containsDeliveryRequest, dispatchKey, evidenceFingerprint, evidenceLifetime, missingDispatch, parseSuggestion, readReport, shaPattern, testEvidence, updateScope, validIntegration } from './delivery'
-import type { DeliveryAction, DeliveryCandidate, DeliveryCard, DeliveryMessage, DeliveryProject, DeliveryView, MergePlan, MergeResult, MergeTarget, ProductionProof } from './delivery'
+import type { DeliveryAction, DeliveryCandidate, DeliveryCard, DeliveryMessage, DeliveryProject, DeliveryTakeoverScan, DeliveryView, MergePlan, MergeResult, MergeTarget, ProductionProof } from './delivery'
 import { deliveryGit } from './delivery-git'
 
 type CardContext = {
@@ -17,6 +17,7 @@ type Adapter = {
   load(): Promise<Record<string, DeliveryCard>>
   save(cards: Record<string, DeliveryCard>): Promise<void>
   context(id: string): Promise<CardContext | null>
+  inspect?(id: string, candidate: DeliveryCandidate): Promise<DeliveryTakeoverScan>
   locate(id: string, project: DeliveryProject): Promise<{path: string; engine?: ReturnType<typeof deliveryGit>} | null>
   bot(machine: 'mac' | 'windows', host?: string, installation?: string): Promise<Bot>
   send(message: DeliveryMessage, body: string): Promise<Pick<DeliveryMessage, 'state' | 'requestId'>>
@@ -104,6 +105,13 @@ export function deliveryBoard(adapter: Adapter) {
   async function reconcileScope(id: string, card: DeliveryCard) {
     const context = await adapter.context(id)
     return !!context && !context.archived && scopeMatches(context, card.projects)
+  }
+
+  async function scan(id: string, context: CardContext): Promise<DeliveryTakeoverScan[]> {
+    if (!adapter.inspect) return context.candidates.map(candidate => ({key: candidate.key, state: 'unknown' as const, detail: '当前主机未提供只读 Git 扫描'}))
+    return Promise.all(context.candidates.map(candidate => adapter.inspect!(id, candidate).catch(error => ({
+      key: candidate.key, state: 'unknown' as const, detail: error instanceof Error ? error.message : 'Git 扫描失败'
+    }))))
   }
 
   async function routes(id: string, card: DeliveryCard) {
@@ -204,14 +212,20 @@ export function deliveryBoard(adapter: Adapter) {
       return { ...await adapter.bot(machine, hostId, installationId), token: randomUUID(), startedAt: now(), state: 'pending' as const }
     }
     const routing = context.routingMachine ?? context.candidates[0]?.machine
-    if (input.action === 'takeover') {
+    if (input.action === 'scan') {
+      view.takeover = await scan(input.id, context)
+    } else if (input.action === 'takeover') {
       if (old?.version || old?.takeover) return {...view, card}
       if (input.confirmation !== '接管') throw Error('请明确输入“接管”确认已有需求范围')
-      if (!context.complete || !context.candidates.length || !Array.isArray(input.rows) || input.rows.length !== context.candidates.length) {
+      const scanned = view.takeover ?? await scan(input.id, context)
+      const rows = input.rows ?? scanned.flatMap(item => item.state === 'ready' && item.commit && context.notes.trim()
+        ? [{key: item.key, commit: item.commit, task: context.name, acceptance: context.notes.trim()}] : [])
+      if (!context.complete || !context.candidates.length || rows.length !== context.candidates.length) {
         throw Error('关联仓库、工作区或分支不完整，无法接管；请先修正范围')
       }
       const used = new Set<string>()
-      const projects = input.rows.map(row => {
+      if (rows.length !== context.candidates.length) throw Error('存在未核验仓库，请先刷新只读扫描并处理异常')
+      const projects = rows.map(row => {
         const candidate = context.candidates.find(item => item.key === row.key)
         if (!candidate || used.has(candidate.projectId) || !shaPattern.test(row.commit) || !row.task?.trim() || !row.acceptance?.trim()) {
           throw Error('接管范围缺少仓库、完整提交号、分工或验收条件')

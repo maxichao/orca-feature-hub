@@ -4,6 +4,7 @@ import { mirrorFeatures } from './windows-model'
 import { mirrorCipher } from './windows-cache'
 import { deliveryBoard, scopeMatches as deliveryScopeMatches } from './delivery-board'
 import { deliveryScope } from './delivery-scope'
+import { deliveryGit } from './delivery-git'
 import { windowsDeliveryGit } from './delivery-windows'
 import type { DeliveryCard } from './delivery'
 import { unlink as removeDeliveryPrompt } from 'node:fs/promises'
@@ -3083,6 +3084,20 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
     },
     save: cards => orca.storage.set(deliveryStorage, cards),
     context: deliveryContext,
+    async inspect(id, candidate) {
+      const ctx = await deliveryContext(id)
+      if (!ctx?.complete || !ctx.candidates.some(item => item.key === candidate.key)) return {key: candidate.key, state: 'unknown', detail: '关联范围已变化'}
+      if (candidate.hostId) return {key: candidate.key, state: 'unknown', detail: 'Windows 配对工作区请在目标主机刷新只读扫描'}
+      const ws = ctx.snapshot.workspaces[candidate.workspaceId]
+      if (!ws || !ws.path) return {key: candidate.key, state: 'unknown', detail: '未找到绑定工作区'}
+      try {
+        const engine = deliveryGit()
+        const result = await engine.inspect(ws.path, candidate.branch)
+        if (result.branch !== candidate.branch) return {key: candidate.key, commit: result.commit, summary: result.summary, state: 'drift', detail: `当前分支为 ${result.branch}`}
+        if (result.dirty) return {key: candidate.key, commit: result.commit, summary: result.summary, state: 'dirty', detail: '工作区有未提交改动'}
+        return {key: candidate.key, commit: result.commit, summary: result.summary, state: 'ready', detail: '已核实当前分支与干净工作区'}
+      } catch { return {key: candidate.key, state: 'unknown', detail: 'Git 只读扫描失败'} }
+    },
     async locate(id, project) {
       const ctx = await deliveryContext(id)
       if (!ctx?.complete || !ctx.candidates.some(candidate => candidate.key === project.key)) return null

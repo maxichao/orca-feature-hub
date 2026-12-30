@@ -297,6 +297,7 @@ function resetCrossAgentPreview(): void {
 }
 
 function closeCrossAgentDrawer(): void {
+  set(relayForm, null)
   set(crossAgentDrawerFeatureIdAtom, null)
   resetCrossAgentPreview()
   set(crossUserPromptAtom, '')
@@ -544,6 +545,10 @@ async function handleLaunchCrossAgentSubmit(featureId: string): Promise<void> {
   )
   if (res) {
     acceptSnapshot(res.snapshot)
+    if (res.relayPreview) {
+      set(relayForm, {id:featureId, preview:res.relayPreview, expanded:true, confirmed:false, task:''})
+      return
+    }
     closeCrossAgentDrawer()
     set(feedbackAtom, {
       tone: res.crossAgent.handoff?.state === 'rejected' ? 'danger' :
@@ -565,7 +570,7 @@ const relayForm = atom<RelayForm | null>('relay.form', null)
 
 function relayCard(feature: FeatureGroup, snapshot: DashboardSnapshot, busy: boolean) {
   const id = feature.id
-  const binding = snapshot.windowsBindings![id]
+  const binding = snapshot.windowsBindings?.[id] || feature.crossAgent
   const state = snapshot.relayStates?.[id]
   const status = state ? {
     sending: '接力已登记，结果待核验',
@@ -573,7 +578,7 @@ function relayCard(feature: FeatureGroup, snapshot: DashboardSnapshot, busy: boo
     rejected: '本机拒绝了接力',
     accepted: 'Hermes 已受理，PM-win 送达待核验',
     delivered: 'PM-win 收件已核实'
-  }[state] : '旧交接待核验'
+  }[state] : read(relayForm)?.preview.firstHandoff ? '首次交接待确认' : '旧交接待核验'
   const current = read(relayForm)
   const form = !state && current?.id === id ? current : null
   const verify = async () => {
@@ -588,7 +593,7 @@ function relayCard(feature: FeatureGroup, snapshot: DashboardSnapshot, busy: boo
   }
   return <Box border padding="sm" radius="sm">
     <Stack gap="sm">
-      <Text size="xs">{binding.hostWorkspaceName + ' · ' + binding.botName}</Text>
+      <Text size="xs">{(binding?.hostWorkspaceName || form?.preview.host) + ' · PM-win'}</Text>
       <Text tone={state === 'delivered' ? 'success' : 'warning'}>{status}</Text>
       {!form?.expanded ? <Stack gap="xs">
         <Button size="sm" variant="outline" disabled={busy} onPress={verify}>只读核验交接</Button>
@@ -596,7 +601,7 @@ function relayCard(feature: FeatureGroup, snapshot: DashboardSnapshot, busy: boo
           确认未送达，重新交接
         </Button> : null}
       </Stack> : <Stack gap="sm">
-        <Text weight="semibold">重新交接预览</Text>
+        <Text weight="semibold">{form.preview.firstHandoff ? '首次交接预览' : '重新交接预览'}</Text>
         <Text>本机 Hermes 主会话</Text>
         <Text>{'转交至 ' + form.preview.host + ' · PM-win 新会话'}</Text>
         <Text>{'标题：' + form.preview.title}</Text>
@@ -608,11 +613,11 @@ function relayCard(feature: FeatureGroup, snapshot: DashboardSnapshot, busy: boo
         {!form.task.trim() ? <Text size="xs" tone="warning">请先填写任务说明，再勾选确认。</Text>
           : form.task.length > 240 ? <Text size="xs" tone="warning">任务说明不能超过 240 个字符。</Text> : null}
         <Text size="xs">仅发送上列数据、目标标识和接力规则。原备注、文件、Git 和对话记录不随单发送。</Text>
-        <Text tone="warning">未查到回执仍可能已经送达。请先检查 PM-win 收件记录，重复交接可能导致任务执行两次。</Text>
+        {!form.preview.firstHandoff ? <Text tone="warning">未查到回执仍可能已经送达。请先检查 PM-win 收件记录，重复交接可能导致任务执行两次。</Text> : null}
         <Text size="xs">{form.stale ? '请重新核验并再次确认。草稿仅保留在当前面板。'
           : '核验有效至 ' + new Date(form.preview.expires).toLocaleTimeString() + '，过期请重新核验。'}</Text>
-        <Button size="sm" variant="outline" disabled={busy} onPress={verify}>重新只读核验</Button>
-        <Checkbox label="我已核实旧交接未送达" checked={form.confirmed} disabled={busy || Boolean(form.stale)}
+        {!form.preview.firstHandoff ? <Button size="sm" variant="outline" disabled={busy} onPress={verify}>重新只读核验</Button> : null}
+        <Checkbox label={form.preview.firstHandoff ? "我授权本机 Hermes 向上述目标交接此范围" : "我已核实旧交接未送达"} checked={form.confirmed} disabled={busy || Boolean(form.stale)}
           onChange={confirmed => set(relayForm, { ...form, confirmed })} />
         <Button tone="accent" size="sm" disabled={busy || Boolean(form.stale) || !form.confirmed || !form.task.trim() || form.task.length > 240}
           onPress={async () => {
@@ -625,6 +630,7 @@ function relayCard(feature: FeatureGroup, snapshot: DashboardSnapshot, busy: boo
             if (!result) {
               set(relayForm, { ...form, stale: true, confirmed: false })
             } else {
+              if (form.preview.firstHandoff) closeCrossAgentDrawer()
               set(relayForm, null)
               acceptSnapshot(result.snapshot)
               set(feedbackAtom, { tone: 'warning', title: result.message })
@@ -637,7 +643,8 @@ function relayCard(feature: FeatureGroup, snapshot: DashboardSnapshot, busy: boo
 }
 
 function handoffActions(id: string, binding: FeatureCrossAgent, busy: boolean) {
-  const state = binding.handoff?.state ?? 'unknown'
+  const relay = read(snapshotAtom)?.relayStates?.[id]
+  const state = (relay === 'sending' ? 'unknown' : relay) ?? binding.handoff?.state ?? 'unknown'
   const label = { unknown: '送达待核验', rejected: '已拒绝，未发出', accepted: '已受理，送达待核验', delivered: '已确认送达' }[state]
   return <Row gap="xs" wrap>
     <Text size="xs">{[label, binding.botName, binding.handoff?.code].filter(Boolean).join(' · ')}</Text>
@@ -645,7 +652,7 @@ function handoffActions(id: string, binding: FeatureCrossAgent, busy: boolean) {
       const result = await runAction(() => plugin.request('feature.verifyHandoff', { featureId: id }))
       if (result) set(feedbackAtom, { tone: result.state === 'delivered' ? 'success' : 'warning', title: result.message })
     }}>只读核验交接</Button>
-    {state === 'rejected' || state === 'delivered'
+    {!relay && (state === 'rejected' || state === 'delivered')
       ? <Button size="xs" disabled={busy} onPress={() => handleClearCrossAgent(id)}>手动解绑</Button>
       : <Text size="xs" tone="warning">请核对目标收件记录，请勿重复发送</Text>}
   </Row>
@@ -2048,6 +2055,8 @@ function renderCrossAgentDrawer(feature: FeatureGroup, busy: boolean) {
   const localScopeLabel = snapshot?.localPlatform === 'win32' ? 'Windows 本机'
     : snapshot?.localPlatform === 'darwin' || delivery?.machine === 'mac' || guarded?.protectedScope ? 'Mac 本机' : '本机'
 
+  const form = read(relayForm)
+  if (snapshot && form?.id === feature.id && form.preview.firstHandoff) return relayCard(feature,snapshot,busy)
   return (
     <Box border="accent" radius="sm" padding="xs" gap="xs" background="muted">
       <Row justify="between" align="center" gap="xs" wrap>

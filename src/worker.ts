@@ -763,7 +763,7 @@ type RelayRoute = Pick<RelayRecord, 'home' | 'hermesId' | 'installation'> & {
   hostId: string
   botId: string
 }
-type RelayDraft = RelayPreview & { route: RelayRoute; featureId: string }
+type RelayDraft = RelayPreview & { route: RelayRoute; featureId: string; intendedBinding?: FeatureCrossAgent; panelId?: string }
 const relayId = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/
 const relayUuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
 
@@ -841,7 +841,7 @@ function relayEnvelope(draft: RelayDraft, task: string) {
   const { host, hostId, botId, installation } = draft.route
   const payload = JSON.stringify({ ticket: draft.ticket, title: draft.title, scope: draft.scope, task })
   return [
-    'Feature Hub 单次接力。用户已确认旧交接未送达。请在本机 Hermes 自己的会话中处理。',
+    draft.firstHandoff ? 'Feature Hub 首次交接。用户已确认本次范围并委托本机 Hermes 使用自己的身份交接。' : 'Feature Hub 单次接力。用户已确认旧交接未送达。请在本机 Hermes 自己的会话中处理。',
     '先核对配对主机 ' + host + ' 的环境 ID ' + hostId + '、安装 ID ' + installation + ' 和唯一启用的 PM-win ID ' + botId + '。身份不符、存在旧交接或本单已处理就停止。',
     '仅允许一次 orca orchestration send，参数为 --on ' + hostId + ' --to bot:' + botId + ' --chat new --type handoff --subject FH-' + draft.ticket + ' --full --json。',
     '用单个 --body 参数原样传递末行 JSON。参数按数组传入。禁止指定发送身份、重试、修改目标、自己执行任务或附加其他信息。',
@@ -1123,6 +1123,45 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
     return { title, scope, target, pending: binding.pendingChat }
   }
 
+  async function firstRelayContext(entry: FeatureGroup, binding: FeatureCrossAgent) {
+    const mirror = localMirror()
+    if (entry.status === 'archived' || entry.crossAgent || bindingsLocked || !windowsSource || !mirror ||
+        windows.error || mirror.warning || mirror.hostId !== windowsSource.environmentId ||
+        mirror.installationId !== windowsSource.installationId || mirror.hostId !== binding.hostId ||
+        !mirror.cardsAt || !mirror.inventoryAt || Date.now() - Math.min(mirror.cardsAt, mirror.inventoryAt) > 300000)
+      throw Error('需求、绑定或 Windows 清单已变化，请刷新后重新预览')
+    const snapshot = await buildSnapshot({cachedOnly:true})
+    const selected = selectedRoute(entry, snapshot, binding.projectKey)
+    const plan = selected ? selected.plan : remotePlan(entry, snapshot)
+    if (plan ? plan.host !== mirror.hostId || !await scopeMatches(binding, plan) :
+        binding.approvedScope || selected || projectScope(entry,snapshot).protectedScope || entry.developmentLocation === 'mac')
+      throw Error('项目范围已变化，请重新预览')
+    let lines = plan?.body.split('\n')
+    if (!lines) {
+      if (entry.workspaceIds.length || entry.branchRefs.length || !entry.remoteRefs?.length)
+        throw Error('请先关联 Windows 项目并重新预览')
+      lines = entry.remoteRefs.map(ref => {
+        const items = ref.kind === 'project' ? mirror.projects : mirror.workspaces
+        const item = items.find(row => row.id === ref.id)
+        if (!item || ref.hostId !== mirror.hostId || (ref.installationId && ref.installationId !== mirror.installationId))
+          throw Error('Windows 关联已变化，请重新预览')
+        return [item.name,item.branch].filter(Boolean).join(' · ') + ' [' + item.id + ']'
+      })
+      for (const branch of entry.windowsBranches || []) {
+        const project = mirror.projects.find(row => row.id === branch.projectId)
+        if (!project) throw Error('Windows 分支所属项目已变化')
+        lines.push('分支 ' + project.name + ' · ' + branch.branch)
+      }
+    }
+    const scope = lines.map(line => {
+      const match = line.match(/^(.+) \[([a-zA-Z0-9_-]+)\]$/)
+      const label = (match?.[1] || line).split(' · ').map(part => relayText(part)).join(' · ')
+      if (match && !relayId.test(match[2])) throw Error('项目标识无法核验')
+      return match ? label + ' [' + match[2] + ']' : label
+    })
+    return {title:relayText(entry.name), scope, target:await relayRoute(binding, mirror.installationId)}
+  }
+
   async function inspectRelay(id: string) {
     draft = undefined
     const context = await relayContext(id)
@@ -1151,7 +1190,7 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
   async function persistBinding(state: FeatureHubStoredState, entry: FeatureGroup, binding: FeatureCrossAgent) {
     if (entry.windowsBranches) {
       const next = { ...windowsBindings, [entry.id]: binding }
-      await orca.storage.set(bindingsKey, await mirrorCipher('seal', JSON.stringify(next)))
+      await orca.storage.set(bindingsKey, await bindingCipher('seal', JSON.stringify(next)))
       windowsBindings = next
       return {feature: {...entry, crossAgent: binding}}
     }
@@ -2567,7 +2606,7 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
   }))
 
   disposables.push(
-    orca.panels.handle('feature.launchCrossAgent', (input) => route(async () => {
+    orca.panels.handle('feature.launchCrossAgent', (input, requestContext) => route(async () => {
       const featureId = input.featureId?.trim()
       const isBot = input.surface === 'bot'
       const botName = input.botName?.trim()
@@ -2640,6 +2679,19 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
             if ((guarded || input.scopePreview) && (!plan || plan.host !== hostId || input.scopePreview !== JSON.stringify(plan))) throw Error('项目范围已变化，请重新预览或拆分需求')
             const subject = plan?.subject || entry.name
             const caller = await callerHash(callerEnv)
+            if (!caller && target.name === 'PM-win' && target.hostInstallationId === windows.mirror?.installationId) {
+              const intendedBinding: FeatureCrossAgent = {surface:'bot', hostId, botId:target.id, botName:target.name,
+                agent, hostWorkspaceName:target.hostName || hostId, workspaceId:'', terminalId:null, chatId:null,
+                launchedAt:Date.now(), ...(plan ? {approvedScope:await digest(JSON.stringify(plan))} : {}),
+                ...(selected ? {projectKey:selected.tab.key} : {})}
+              const context = await firstRelayContext(entry,intendedBinding)
+              const relayPreview: RelayPreview = {firstHandoff:true, token:globalThis.crypto.randomUUID(),
+                ticket:globalThis.crypto.randomUUID(), expires:Date.now()+180000, host:context.target.host,
+                title:context.title, scope:context.scope}
+              draft = {...relayPreview, route:context.target, featureId, intendedBinding, panelId:requestContext.panel.id}
+              return {feature:entry, crossAgent:intendedBinding, relayPreview, contextFilePath:null,
+                fellBackToTerminal:false, message:'请确认由本机 Hermes 交接'}
+            }
             if (!caller) throw workerError('action_failed', '未发出（missing_caller）：插件缺少 Orca 会话或在线终端身份。请从有身份的 Orca 会话发起跨机交接。')
             if (!target.hostInstallationId) throw workerError('action_failed', '未发出：无法确认配对主机的安装身份')
             const initial: RemoteHandoff = { state: 'unknown', callerHash: caller, installationId: target.hostInstallationId }
@@ -2802,28 +2854,33 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
     }))
   )
 
-  disposables.push(orca.panels.handle('feature.confirmRelay', input => route(() => writeState(async () => {
+  disposables.push(orca.panels.handle('feature.confirmRelay', (input, requestContext) => route(() => writeState(async latest => {
     const approved = draft
     await relayReady
     if ((await readLedger())[input.featureId]) throw Error('本次接力已登记，请只读核验，勿重复发送')
     if (!approved) throw Error('预览已使用或工作进程已重启，请重新只读核验')
+    if (approved.panelId && approved.panelId !== requestContext.panel.id) throw Error('请在原面板确认交接')
     if (approved.featureId !== input.featureId) throw Error('当前需求与预览不一致，请重新只读核验')
     if (approved.token !== input.token) throw Error('核验凭证已更新或不匹配，请重新只读核验')
-    if (input.confirmed !== true) throw Error('请本人核实旧交接未送达，再勾选确认')
+    if (input.confirmed !== true) throw Error(approved.firstHandoff ? '请本人确认接力授权' : '请本人核实旧交接未送达，再勾选确认')
     if (Date.now() >= approved.expires) throw Error('三分钟核验有效期已过，请重新只读核验')
     const id = approved.featureId
     if (input.task.length > 240) throw Error('任务说明不能超过 240 个字符')
     const task = relayText(input.task.trim())
     draft = undefined
-    const context = await relayContext(id)
+    const entry = latest.features.find(f => f.id === id) || windowsFeature(id)
+    if (!entry) throw Error('需求已删除，请重新预览')
+    const context = approved.intendedBinding ? {...await firstRelayContext(entry, approved.intendedBinding), pending:undefined} : await relayContext(id)
     if (context.title !== approved.title || JSON.stringify(context.scope) !== JSON.stringify(approved.scope) ||
         JSON.stringify(context.target) !== JSON.stringify(approved.route)) throw Error('目标或项目范围已变化，请重新核验')
-    const previousChats = await checkOriginal(context.target, context.pending)
+    const previousChats = context.pending ? await checkOriginal(context.target, context.pending) :
+      (await remoteChats(context.target)).map(chat => chat.id)
     relays = await readLedger()
     if (relays[id]) throw Error('本次接力已登记，请只读核验，勿重复发送')
     if (Date.now() >= approved.expires) throw Error('复核期间预览已过期，请重新只读核验')
     const { home, hermesId, installation } = approved.route
     const reservation: RelayRecord = { state: 'sending', ticket: approved.ticket, home, hermesId, installation, previousChats }
+    if (approved.intendedBinding) await persistBinding(latest, entry, approved.intendedBinding)
     await saveRelay(id, reservation)
     const record = await submitRelay(approved, task, reservation)
     await saveRelay(id, record)
@@ -2843,6 +2900,20 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
     const entry = current.features.find(f => f.id === featureId) || windowsFeature(featureId)
     const binding = entry?.crossAgent
     if (!binding?.hostId || !binding.botId) throw Error('找不到原跨机交接记录，请刷新')
+    if (relays[featureId] && !binding.handoff && binding.botName === 'PM-win') {
+      return writeState(async () => {
+        const record = (await readLedger())[featureId]
+        const target = await relayRoute(binding, record.installation)
+        const verified = await verifyRelay(target, record)
+        if (verified !== record) {
+          await saveRelay(featureId, verified)
+          await publishSnapshot({cachedOnly:true})
+        }
+        return {state:verified.state === 'sending' ? 'unknown' as const : verified.state,
+          message:verified.state === 'delivered' ? '已核对 Hermes 回执和 PM-win 收件' :
+            verified.state === 'rejected' ? '本机已拒绝交接' : 'PM-win 送达待核验，请勿重复发送'}
+      })
+    }
     const original = normalizeHandoff(binding.handoff)
     const unknown = (reason: string) => ({
       state: 'unknown' as const, message: reason + '。请在原主机核对 Bot 收件记录，请勿重复发送。'

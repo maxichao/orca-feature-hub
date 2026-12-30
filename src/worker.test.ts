@@ -1576,14 +1576,20 @@ describe('worker integration', () => {
       windowsChatBindingsV1: encrypted,
       windowsMirrorV1: await cipher('seal', JSON.stringify(mirror))
     }
+    let collectedMirror = mirror
     let mirrorSync: ReturnType<typeof windowsSync>
     const module = { default: (api: Parameters<typeof main.activateWorker>[0]) => main.activateWorker(api,
       (storage, command) => {
-        mirrorSync = windowsSync(storage, command, async () => ({ ...mirror, updatedAt: Date.now() }), cipher)
+        mirrorSync = windowsSync(storage, command, async () => ({ ...collectedMirror, updatedAt: Date.now() }), cipher)
         return mirrorSync
       }, {}, cipher, { environmentId: 'win', installationId: 'install', sshAlias: 'pilot' }) }
-    for (const scenario of ['panel','accepted','timeout','wrongHome','refused','malformed','mac','project']) {
-      const host = mockHost({ storage: { ...initial }, results: {
+    for (const scenario of ['panel','accepted','timeout','wrongHome','refused','malformed','mac','project','first','firstTimeout','firstRefused','firstStale']) {
+      const freshScenario = scenario.startsWith('first')
+      const sample = {...mirror, projects:[{id:'one',name:'Orders'},{id:'two',name:'Billing'}],
+        cards:[{...mirror.cards[0],branchRefs:[{projectId:'one',branch:'main'},{projectId:'two',branch:'main'}]}]}
+      collectedMirror = freshScenario ? sample : mirror
+      const fixture = freshScenario ? {windowsMirrorV1:await cipher('seal',JSON.stringify(sample))} : initial
+      const host = mockHost({ storage: { ...fixture }, results: {
         'project.list': () => ({ projects: [], truncated: false }), 'workspace.list': () => ({ workspaces: [], truncated: false }),
         'agents.list': () => ({ agents: [] }), 'statusBar.update': () => ({ ok: true })
       } })
@@ -1616,8 +1622,8 @@ describe('worker integration', () => {
           { id: remoteId, to: 'orca_session_id:' + chat, type: 'handoff', subject: 'FH-' + ticket }
         ] })
         if (args[1] === 'send') {
-          if (scenario === 'timeout') throw Object.assign(Error('private raw'), { killed: true })
-          if (scenario === 'refused') throw Object.assign(Error('private raw'), { stdout: '{"ok":false,"error":{"data":{"effectsApplied":false}}}' })
+          if (scenario === 'timeout' || scenario === 'firstTimeout') throw Object.assign(Error('private raw'), { killed: true })
+          if (scenario === 'refused' || scenario === 'firstRefused') throw Object.assign(Error('private raw'), { stdout: '{"ok":false,"error":{"data":{"effectsApplied":false}}}' })
           if (scenario === 'malformed') return 'bad output'
           return json({ status: 'accepted', receipt: { orcaSessionId: scenario === 'wrongHome' ? chat : home, requestId, delivery: 'admitted_queued' } })
         }
@@ -1626,6 +1632,51 @@ describe('worker integration', () => {
       let worker = await mountWorker(module, { host })
       const inspect = () => worker.request('feature.verifyHandoff', key)
       try {
+        if (freshScenario) {
+          const view = await mount(relayPanel,{host:mockHost({requests:{
+            'hub.snapshot': input => worker.request('hub.snapshot',input),
+            'bot.list': () => worker.request('bot.list'),
+            'feature.launchCrossAgent': input => worker.request('feature.launchCrossAgent',input),
+            'feature.confirmRelay': input => worker.request('feature.confirmRelay',input)
+          }})})
+          try {
+            await view.press({text:'▸ Windows 同步需求（1）'})
+            await view.press({text:'预览 Windows 交接'})
+            await view.press({text:'交给 Bot'})
+            assert.ok(view.find({text:'首次交接预览'}))
+            assert.ok(view.find({text:/Orders.*one[\s\S]*Billing.*two/}))
+            assert.equal(sent().length,0)
+            const confirm = {text:'确认交给本机 Hermes'}
+            assert.equal(view.find(confirm)?.disabled,true)
+            await view.type({label:'任务说明'},'分析异常原因')
+            await view.toggle({label:'我授权本机 Hermes 向上述目标交接此范围'})
+            if (scenario === 'firstStale') installationId = 'changed'
+            await view.press(confirm)
+            if (scenario === 'firstStale') {
+              assert.equal(sent().length,0)
+              assert.equal((await worker.request('hub.snapshot',{})).windowsBindings?.[id],undefined)
+            } else {
+              assert.equal(sent().length,1)
+              assert.ok(sent()[0].includes('orca_session_id:'+home))
+              assert.ok(!sent()[0].join(' ').includes('private notes'))
+              const snapshot = await worker.request('hub.snapshot',{})
+              assert.equal(snapshot.windowsBindings?.[id]?.botId,'pm')
+              assert.equal(snapshot.relayStates?.[id],scenario === 'first' ? 'accepted' : scenario === 'firstTimeout' ? 'unknown' : 'rejected')
+              if (scenario === 'first') {
+                const payload = JSON.parse(sent()[0][sent()[0].indexOf('--text')+1].split('\n').pop()!)
+                ticket = payload.ticket
+                remoteId = 'msg_confirmed'
+                ack = 'FH_ACK ' + ticket + ' ' + remoteId
+                await worker.deactivate()
+                worker = await mountWorker(module,{host})
+                assert.equal((await inspect()).state,'delivered')
+              }
+              await assert.rejects(worker.request('feature.launchCrossAgent',{featureId:id,surface:'bot',agent:'codex',hostId:'win',botId:'pm',botName:'PM-win'}))
+              assert.equal(sent().length,1)
+            }
+          } finally {await view.unmount()}
+          continue
+        }
         if (scenario === 'panel') {
           const submissions: Array<{ token: string; task: string; confirmed: boolean; featureId: string }> = []
           const view = await mount(relayPanel, { host: mockHost({ requests: {

@@ -38,6 +38,7 @@ export type RemoteHandoff = {
 }
 
 export type RelayPreview = {
+  firstHandoff?: true
   expires: number
   token: string
   host: string
@@ -290,6 +291,7 @@ export type FeatureContextPreview = {
 }
 
 export type LaunchCrossAgentResult = {
+  relayPreview?: RelayPreview
   feature: FeatureGroup
   crossAgent: FeatureCrossAgent
   contextFilePath: string | null

@@ -780,7 +780,8 @@ function relayText(text: string) {
 // Punctuation belongs to an inventory name only when its complete ID and name
 // match the worker-generated scope. Task instructions still use relayText.
 function relayProjectLine(line: string, entry: FeatureGroup, mirror: NonNullable<DashboardSnapshot['windows']>) {
-  const project = mirror.projects.find(p => line === p.name + ' [' + p.id + ']')
+  const project = mirror.projects.find(p => line === p.name + ' [' + p.id + ']' ||
+    (p.branch && line === p.name + ' · ' + p.branch + ' [' + p.id + ']'))
   const branch = entry.windowsBranches?.find(b => {
     const item = mirror.projects.find(p => p.id === b.projectId)
     return item && line === '分支 ' + item.name + ' · ' + b.branch
@@ -793,6 +794,7 @@ function relayProjectLine(line: string, entry: FeatureGroup, mirror: NonNullable
     throw Error('Windows 项目名称格式无法核验')
   relayText(item.name.replace(/[._]/g, ' '))
   if (branch) relayText(branch.branch)
+  if (project?.branch && line !== project.name + ' [' + project.id + ']') relayText(project.branch)
   return line
 }
 

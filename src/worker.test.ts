@@ -1633,11 +1633,12 @@ describe('worker integration', () => {
       const inspect = () => worker.request('feature.verifyHandoff', key)
       try {
         if (freshScenario) {
+          let confirmation: {featureId:string; token:string; task:string; confirmed:boolean} | undefined
           const view = await mount(relayPanel,{host:mockHost({requests:{
             'hub.snapshot': input => worker.request('hub.snapshot',input),
             'bot.list': () => worker.request('bot.list'),
             'feature.launchCrossAgent': input => worker.request('feature.launchCrossAgent',input),
-            'feature.confirmRelay': input => worker.request('feature.confirmRelay',input)
+            'feature.confirmRelay': input => { confirmation = input; return worker.request('feature.confirmRelay',input) }
           }})})
           try {
             await view.press({text:'▸ Windows 同步需求（1）'})
@@ -1661,6 +1662,8 @@ describe('worker integration', () => {
               assert.equal(sent().length,0)
               assert.equal((await worker.request('hub.snapshot',{})).windowsBindings?.[id],undefined)
             } else {
+              assert.ok(confirmation)
+              await assert.rejects(worker.request('feature.confirmRelay',confirmation!))
               assert.equal(sent().length,1)
               assert.ok(sent()[0].includes('orca_session_id:'+home))
               assert.ok(!sent()[0].join(' ').includes('private notes'))

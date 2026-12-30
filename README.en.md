@@ -4,11 +4,11 @@
 
 ![Teal repository branches converge into one feature](assets/cover.png)
 
-Feature Hub is an Orca sidebar plugin for work spanning several Git repositories. Version `0.2.22` groups worktrees and local branches by feature, shows Git and agent status, creates worktrees in background batches with deduplication, and hands cross-repository context to a local Orca Bot (such as `PM`) in a dedicated chat while keeping per-repo Chat/CLI launches. Focus mode temporarily hides unrelated Git projects and restores their previous visibility when you exit.
+Feature Hub is an Orca sidebar plugin for work spanning several Git repositories. Version `0.2.23` groups worktrees and local branches by feature, shows Git and agent status, creates worktrees in background batches with deduplication, and hands cross-repository context to a local Orca Bot (such as `PM`) in a dedicated chat while keeping per-repo Chat/CLI launches. Focus mode temporarily hides unrelated Git projects and restores their previous visibility when you exit.
 
 Use **新建需求** in the feature list header to open the form. Choose Mac or Windows for the feature. Its projects appear in vertical, initially collapsed groups. Cancel discards the draft, while a failed save keeps the fields available for retry. Handoffs for features with a development location check the selected workspaces, project mappings and target PM (PM-mac or PM-win) before sending.
 
-Choose a local or paired host in the Bot selector. Local PM-mac is preferred. The paired-host preview includes the proposed title and instructions and excludes local paths, Git history and chat summaries. Direct delivery requires a valid Orca session or live terminal identity from the host. For a first PM-win handoff from a panel without this identity, Feature Hub offers a local Hermes relay when it can verify the Windows project scope. Review the target and projects, enter short instructions, check the authorization box, and confirm. After Hermes accepts the request, verify remote delivery on the original card.
+Choose a local or paired host in the Bot selector. Local PM-mac is preferred. The paired-host preview includes the proposed title and instructions and excludes local paths, Git history and chat summaries. Direct delivery requires a valid Orca session or live terminal identity from the host. For a first PM-win handoff from a panel without this identity, Feature Hub offers a local Hermes relay when it can verify the Windows project scope. Inventory project names may contain dots and underscores. Review the target and projects, enter short instructions, check the authorization box, and confirm. After Hermes accepts the request, verify remote delivery on the original card.
 
 For accepted or unconfirmed handoffs, select **只读核验交接** (read-only verification) on the feature card. The plugin checks the paired installation and target Bot and looks up the receipt when the original caller and request ID are available. For older bindings without a request ID, inspect the original host’s inbox. A matching title cannot prove delivery, and a missing receipt cannot prove failure. Unresolved handoffs keep their bindings and block repeat sends.
 
@@ -29,7 +29,7 @@ Requires **Orca >= 1.4.300**, local Git and readable repository paths. Windows a
 ```sh
 orca plugin install maxichao/orca-feature-hub
 # Optional: pin a published version
-orca plugin install maxichao/orca-feature-hub@v0.2.22
+orca plugin install maxichao/orca-feature-hub@v0.2.23
 ```
 
 Code plugins require consent. The initial command returns `approval_required` (exit 3), the source, requested access and a content fingerprint; it does not install the plugin without approval. Read the access and data-flow sections below. If you agree, use the fingerprint returned for that exact command:

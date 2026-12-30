@@ -1583,9 +1583,9 @@ describe('worker integration', () => {
         mirrorSync = windowsSync(storage, command, async () => ({ ...collectedMirror, updatedAt: Date.now() }), cipher)
         return mirrorSync
       }, {}, cipher, { environmentId: 'win', installationId: 'install', sshAlias: 'pilot' }) }
-    for (const scenario of ['panel','accepted','timeout','wrongHome','refused','malformed','mac','project','first','firstTimeout','firstRefused','firstStale']) {
+    for (const scenario of ['panel','accepted','timeout','wrongHome','refused','malformed','mac','project','first','firstTimeout','firstRefused','firstStale','firstUnsafe']) {
       const freshScenario = scenario.startsWith('first')
-      const sample = {...mirror, projects:[{id:'one',name:'Orders'},{id:'two',name:'Billing'}],
+      const sample = {...mirror, projects:[{id:'one',name:scenario === 'firstUnsafe' ? '../orders' : 'demo.innerservice-open'},{id:'two',name:'demo.carapi'}],
         cards:[{...mirror.cards[0],branchRefs:[{projectId:'one',branch:'main'},{projectId:'two',branch:'main'}]}]}
       collectedMirror = freshScenario ? sample : mirror
       const fixture = freshScenario ? {windowsMirrorV1:await cipher('seal',JSON.stringify(sample))} : initial
@@ -1643,8 +1643,13 @@ describe('worker integration', () => {
             await view.press({text:'▸ Windows 同步需求（1）'})
             await view.press({text:'预览 Windows 交接'})
             await view.press({text:'交给 Bot'})
+            if (scenario === 'firstUnsafe') {
+              assert.equal(view.find({text:'首次交接预览'}),null)
+              assert.equal(sent().length,0)
+              continue
+            }
             assert.ok(view.find({text:'首次交接预览'}))
-            assert.ok(view.find({text:/Orders.*one[\s\S]*Billing.*two/}))
+            assert.ok(view.find({text:/demo\.innerservice-open.*one[\s\S]*demo\.carapi.*two/}))
             assert.equal(sent().length,0)
             const confirm = {text:'确认交给本机 Hermes'}
             assert.equal(view.find(confirm)?.disabled,true)

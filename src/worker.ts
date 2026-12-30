@@ -777,6 +777,25 @@ function relayText(text: string) {
   return text
 }
 
+// Punctuation belongs to an inventory name only when its complete ID and name
+// match the worker-generated scope. Task instructions still use relayText.
+function relayProjectLine(line: string, entry: FeatureGroup, mirror: NonNullable<DashboardSnapshot['windows']>) {
+  const project = mirror.projects.find(p => line === p.name + ' [' + p.id + ']')
+  const branch = entry.windowsBranches?.find(b => {
+    const item = mirror.projects.find(p => p.id === b.projectId)
+    return item && line === '分支 ' + item.name + ' · ' + b.branch
+  })
+  const item = project || (branch && mirror.projects.find(p => p.id === branch.projectId))
+  if (!item) return null
+  if (!relayId.test(item.id) || mirror.projects.filter(p => p.id === item.id).length !== 1)
+    throw Error('项目标识无法核验')
+  if (/[._]/.test(item.name) && !/^[\p{Script=Han}A-Za-z0-9-]+(?:[._][\p{Script=Han}A-Za-z0-9-]+)*$/u.test(item.name))
+    throw Error('Windows 项目名称格式无法核验')
+  relayText(item.name.replace(/[._]/g, ' '))
+  if (branch) relayText(branch.branch)
+  return line
+}
+
 async function relayQuery(args: string[]) {
   try {
     const response: unknown = JSON.parse(await activeOrcaCliExec([...args, '--json'], 8000))
@@ -1114,7 +1133,7 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
       const plan = selected ? selected.plan : remotePlan(card, snapshot)
       if (!plan || plan.host !== mirror.hostId || !binding.approvedScope || !await scopeMatches(binding, plan) ||
           plan.subject !== binding.pendingChat.subject) throw Error('原项目范围无法核对，已停止交接')
-      for (const line of plan.body.split('\n')) scope.push(relayText(line.replace(/\[([a-zA-Z0-9-]+)\]/g, '（$1）')))
+      for (const line of plan.body.split('\n')) scope.push(relayProjectLine(line, card, mirror) ?? relayText(line.replace(/\[([a-zA-Z0-9-]+)\]/g, '（$1）')))
     } else if (binding.pendingChat.subject !== card.name) {
       throw Error('需求标题已变化，请核对原交接')
     }
@@ -1154,6 +1173,8 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
       }
     }
     const scope = lines.map(line => {
+      const projectLine = relayProjectLine(line, entry, mirror)
+      if (projectLine) return projectLine
       const match = line.match(/^(.+) \[([a-zA-Z0-9_-]+)\]$/)
       const label = (match?.[1] || line).split(' · ').map(part => relayText(part)).join(' · ')
       if (match && !relayId.test(match[2])) throw Error('项目标识无法核验')

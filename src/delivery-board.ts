@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { acceptedFingerprint, containsDeliveryRequest, dispatchKey, evidenceFingerprint, evidenceLifetime, missingDispatch, parseSuggestion, readReport, shaPattern, testEvidence, updateScope, validIntegration } from './delivery'
+import { acceptedFingerprint, containsDeliveryRequest, dispatchKey, evidenceFingerprint, evidenceLifetime, missingDispatch, parseSuggestion, readReport, shaPattern, takeoverCommits, takeoverFingerprint, testEvidence, updateScope, validIntegration } from './delivery'
 import type { DeliveryAction, DeliveryCandidate, DeliveryCard, DeliveryMessage, DeliveryProject, DeliveryTakeoverScan, DeliveryView, MergePlan, MergeResult, MergeTarget, ProductionProof } from './delivery'
 import { deliveryGit } from './delivery-git'
 
@@ -99,8 +99,13 @@ export function deliveryBoard(adapter: Adapter) {
     const fingerprint = evidenceFingerprint(card, now())
     const report = await collect(card.integration)
     const integration = fingerprint && report ? validIntegration(report, card) : null
-    card.integrationPassed = integration ? fingerprint : undefined
-    card.integrationEvidence = integration ?? undefined
+    if (integration) {
+      card.integrationPassed = fingerprint
+      card.integrationEvidence = integration
+    } else {
+      delete card.integrationPassed
+      delete card.integrationEvidence
+    }
     if (!fingerprint || card.accepted?.fingerprint !== card.integrationPassed) delete card.accepted
   }
 
@@ -124,7 +129,7 @@ export function deliveryBoard(adapter: Adapter) {
   async function routes(id: string, card: DeliveryCard) {
     if (!acceptedFingerprint(card, now()) || !await reconcileScope(id, card)) throw Error('完整范围、验收或工作区已变化，请刷新核对')
     return Promise.all(card.projects.map(async project => {
-      const commit = card.evidence[dispatchKey(project)]?.commit ?? card.takeover?.commits[project.key]
+      const commit = card.evidence[dispatchKey(project)]?.commit ?? takeoverCommits(card).find(([key]) => key === project.key)?.[1]
       if (!commit) throw Error(project.name + '：缺少已核定需求提交，不能上线')
       const access = await location(id, project, commit)
       if (!access) throw Error(project.name + '：请在能够核对 Git 工作区的主机操作')
@@ -249,39 +254,49 @@ export function deliveryBoard(adapter: Adapter) {
     }
     const routing = context.routingMachine ?? context.candidates[0]?.machine
     if (input.action === 'scan') {
-      view.takeover = await scan(input.id, context)
+      return {...view, card, takeover: await scan(input.id, context),
+        ...(!scopeMatches(context, context.candidates) ? {problem: '关联仓库、工作区或分支不完整，请先修正范围。'} : {})}
     } else if (input.action === 'archiveLegacy') {
       await archiveLegacy(input.id, card, save)
     } else if (input.action === 'takeover') {
-      if (old?.version || old?.takeover) return {...view, card}
+      if (old?.takeover) return {...view, card}
+      if (card.version || card.projects.length) throw Error('仅可接管尚未启用交付范围的旧卡')
       if (input.confirmation !== '接管') throw Error('请明确输入“接管”确认已有需求范围')
       const scanned = view.takeover ?? await scan(input.id, context)
       if (scanned.some(item => item.state !== 'ready' || !item.commit || !['merged', 'unmerged'].includes(item.release) || !['merged', 'unmerged'].includes(item.master))) {
         throw Error('接管证据不足：请处理工作区异常或远端 release/master 未知状态后重试')
       }
-      const rows = input.rows ?? scanned.flatMap(item => item.state === 'ready' && item.commit && context.notes.trim()
-        ? [{key: item.key, commit: item.commit, task: context.name, acceptance: context.notes.trim()}] : [])
-      if (!context.complete || !context.candidates.length || rows.length !== context.candidates.length) {
+      const rows = input.rows ?? scanned.flatMap(item => item.state === 'ready' && item.commit
+        ? [{key: item.key, commit: item.commit, task: context.notes.trim() ? context.name : '', acceptance: context.notes.trim()}] : [])
+      if (!scopeMatches(context, context.candidates) || rows.length !== context.candidates.length || rows.length > 32) {
         throw Error('关联仓库、工作区或分支不完整，无法接管；请先修正范围')
       }
+      if (input.expectedCommits && takeoverFingerprint(input.expectedCommits) !== takeoverFingerprint(rows.map(row => [row.key, row.commit]))) {
+        throw Error('接管范围或提交已漂移，请重新打开看板核对逐仓提交')
+      }
       const used = new Set<string>()
-      if (rows.length !== context.candidates.length) throw Error('存在未核验仓库，请先刷新只读扫描并处理异常')
       const projects = rows.map(row => {
         const candidate = context.candidates.find(item => item.key === row.key)
-        if (!candidate || used.has(candidate.projectId) || !shaPattern.test(row.commit) || !row.task?.trim() || !row.acceptance?.trim()) {
-          throw Error('接管范围缺少仓库、完整提交号、分工或验收条件')
+        if (!candidate || used.has(candidate.projectId) || !shaPattern.test(row.commit)) {
+          throw Error('接管范围缺少唯一关联仓库或完整需求提交')
+        }
+        if (!scanned.some(item => item.key === row.key && item.commit === row.commit)) {
+          throw Error('接管提交已漂移，请重新打开看板核对逐仓提交')
         }
         used.add(candidate.projectId)
-        return {...candidate, task: row.task.trim(), acceptance: row.acceptance.trim(), revision: 1, commit: row.commit} as const
+        return {...candidate, task: row.task?.trim() ?? '', acceptance: row.acceptance?.trim() ?? '', revision: 1, commit: row.commit} as const
       })
       const checks = await Promise.all(projects.map(async project => {
         const access = await location(input.id, project, project.commit)
         return !!access && await access.engine.verifiedHead(access.located, true).catch(() => false)
       }))
-      if (checks.some(ok => !ok)) throw Error('接管证据不足：工作区、分支或提交已漂移，请核对逐仓证据')
-      const commits = Object.fromEntries(projects.map(project => [project.key, project.commit]))
+      const current = await adapter.context(input.id)
+      if (checks.some(ok => !ok) || !current || current.archived || !isDeepStrictEqual(context.candidates, current.candidates) || !current.complete) {
+        throw Error('接管证据不足：工作区、分支或提交已漂移，请核对逐仓证据')
+      }
+      const commits: [string, string][] = projects.map(project => [project.key, project.commit])
       card = {...empty(), version: 1, projects: projects.map(({commit: _commit, ...project}) => project),
-        takeover: {fingerprint: 'takeover:' + JSON.stringify(Object.entries(commits).sort()), at: now(), commits}}
+        takeover: {fingerprint: takeoverFingerprint(commits), at: now(), commits}}
       previews.delete(input.id)
     } else if (input.action === 'scope') {
       card = updateScope(old, input.expected, input.rows, context.candidates)

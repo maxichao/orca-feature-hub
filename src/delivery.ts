@@ -48,7 +48,7 @@ export type DeliveryCard = {
   legacySnapshot?: { at: number; projects: DeliveryCandidate[]; proof: ProductionProof[] }
   archivePending?: boolean
   /** Read-only adoption of an already reviewed feature branch. No dispatch or test evidence is fabricated. */
-  takeover?: { fingerprint: string; at: number; commits: Record<string, string> }
+  takeover?: { fingerprint: string; at: number; commits: [string, string][] | Record<string, string> }
 }
 
 export type DeliveryDraft = Pick<DeliveryProject, 'key' | 'task' | 'acceptance'>
@@ -69,7 +69,7 @@ export type DeliveryTakeoverScan = { key: string; commit?: string; targetCommit?
 
 export type DeliveryAction = { id: string } & (
   | { action: 'view' | 'refresh' | 'suggest' | 'dispatch' | 'integrate' | 'openIntegration' | 'accept' | 'archive' | 'archiveLegacy' | 'reopen' | 'scan' }
-  | { action: 'takeover'; confirmation: string; rows?: DeliveryTakeoverRow[] }
+  | { action: 'takeover'; confirmation: string; rows?: DeliveryTakeoverRow[]; expectedCommits?: [string, string][] }
   | { action: 'scope'; expected: number; rows: DeliveryDraft[] }
   | { action: 'recheck'; key: string }
   | { action: 'policy'; autoRelease: boolean; autoArchive: boolean }
@@ -138,8 +138,17 @@ export function evidenceFingerprint(card: DeliveryCard, now: number) {
 export function acceptedFingerprint(card: DeliveryCard, now: number) {
   const evidence = evidenceFingerprint(card, now)
   if (evidence && card.integrationPassed === evidence && card.accepted?.fingerprint === evidence) return evidence
-  return card.takeover && card.takeover.at <= now && card.takeover.fingerprint === 'takeover:' + JSON.stringify(Object.entries(card.takeover.commits).sort())
+  return card.takeover && card.takeover.at <= now && card.takeover.fingerprint === takeoverFingerprint(takeoverCommits(card))
     ? card.takeover.fingerprint : ''
+}
+
+export function takeoverCommits(card: DeliveryCard): [string, string][] {
+  const commits = card.takeover?.commits
+  return Array.isArray(commits) ? commits : Object.entries(commits ?? {})
+}
+
+export function takeoverFingerprint(commits: [string, string][]) {
+  return 'takeover:' + JSON.stringify([...commits].sort())
 }
 
 type RecordValue = Record<string, unknown>

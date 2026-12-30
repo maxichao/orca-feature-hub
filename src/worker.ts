@@ -1293,9 +1293,11 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
     }
   }
 
+  let snapshotRevision = Date.now()
   async function buildSnapshot(
     options: { refreshGit?: boolean; stateOverride?: FeatureHubStoredState; cachedOnly?: boolean } = {}
   ): Promise<DashboardSnapshot> {
+    const revision = snapshotRevision = Math.max(Date.now(), snapshotRevision + 1)
     await Promise.all([locationsReady, relayReady, bindingsReady])
     const refreshGit = options.refreshGit ?? false
     const [state, projects, wsRes, focusedWorkspaceId] = await Promise.all([
@@ -1512,6 +1514,7 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
       autoGroups,
       focus,
       focusedWorkspaceId,
+      revision,
       updatedAt: Date.now()
     }
   }
@@ -1524,9 +1527,9 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
     options: { refreshGit?: boolean; stateOverride?: FeatureHubStoredState; cachedOnly?: boolean } = {}
   ): Promise<DashboardSnapshot> {
     const sequence = ++publishSequence
-    const snapshot = await buildSnapshot(options)
+    const snapshot = await buildSnapshot({ refreshGit: options.refreshGit, cachedOnly: options.cachedOnly })
     if (sequence < lastPublished && latestSnapshot) return latestSnapshot
-    await syncStatusBar(snapshot)
+    await syncStatusBar(snapshot).catch(() => orca.log('状态栏刷新失败'))
     if (sequence < lastPublished && latestSnapshot) return latestSnapshot
     lastPublished = sequence
     latestSnapshot = snapshot
@@ -1853,9 +1856,7 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
         if (!windowsTimer) windowsTimer = setInterval(sync, 120000)
         void sync()
       }
-      const snapshot = await buildSnapshot({ refreshGit: Boolean(input?.refreshGit) })
-      await syncStatusBar(snapshot)
-      return snapshot
+      return publishSnapshot({ refreshGit: Boolean(input?.refreshGit) })
     })
   )
 
@@ -3203,7 +3204,12 @@ export function activateWorker(orca: OrcaWorkerApi, syncMirror = windowsSync, ca
   })
   const deliveryTimer = setInterval(() => { void delivery.tick().catch(() => orca.log('交付后台核对失败')) }, 5 * 60 * 1000)
   if (typeof deliveryTimer === 'object') deliveryTimer.unref?.()
-  disposables.push(orca.panels.handle('delivery.action', input => delivery.handle(input)), {
+  disposables.push(orca.panels.handle('delivery.action', async input => {
+    const view = await delivery.handle(input)
+    if (input.action !== 'archive' && input.action !== 'archiveLegacy') return view
+    const snapshot = await publishSnapshot({ cachedOnly: true })
+    return { ...view, snapshot }
+  }), {
     dispose: () => { clearInterval(deliveryTimer); delivery.dispose() }
   })
 

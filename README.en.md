@@ -29,7 +29,7 @@ Requires **Orca >= 1.4.300**, local Git and readable repository paths. Windows a
 ```sh
 orca plugin install maxichao/orca-feature-hub
 # Optional: pin a published version
-orca plugin install maxichao/orca-feature-hub@v0.2.20
+orca plugin install maxichao/orca-feature-hub@v0.2.21
 ```
 
 Code plugins require consent. The initial command returns `approval_required` (exit 3), the source, requested access and a content fingerprint; it does not install the plugin without approval. Read the access and data-flow sections below. If you agree, use the fingerprint returned for that exact command:

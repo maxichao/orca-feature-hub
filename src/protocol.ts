@@ -204,6 +204,7 @@ export type BatchJob = {
 }
 
 export type DashboardSnapshot = {
+  revision?: number
   localPlatform?: string
   macRules?: import('./mac-policy').MacRule[]
   windows?: WindowsMirror
@@ -313,7 +314,7 @@ declare module 'orca' {
   interface PluginRequests {
     'delivery.action': {
       input: import('./delivery').DeliveryAction
-      output: import('./delivery').DeliveryView
+      output: import('./delivery').DeliveryView & { snapshot?: DashboardSnapshot }
     }
     'project.macRule': {
       input: {host: string | null; project: string; enabled: boolean; machine?: 'mac' | 'windows'; remoteProject?: string; remoteHost?: string; remoteInstallation?: string; workspace?: string; installation?: string}

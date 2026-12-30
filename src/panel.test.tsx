@@ -376,6 +376,53 @@ describe('panel UI', () => {
     await view.unmount()
   })
 
+  test('legacy archive uses the persisted list and ignores an out-of-order push while keeping search and other rows open', async () => {
+    const before = buildMockSnapshot({revision: 1, localPlatform: 'win32'})
+    const [target, historical] = before.features
+    const other = {...target, id: 'feat-other', name: '另一项支付需求', workspaceIds: ['ws-pay']}
+    before.features = [target, other, historical]
+    const after = {...before, revision: 2, features: [{...target, status: 'archived' as const}, other, historical]}
+    const candidate = {key: 'sample', name: 'order-service', projectId: 'p-order', branch: 'feature/' + 'long-branch-'.repeat(8),
+      workspaceId: 'ws-order', machine: 'windows' as const}
+    const card = {version: 0, projects: [], autoRelease: false, autoArchive: true, dispatch: {}, evidence: {}}
+    let attempts = 0
+    const host = mockHost({requests: {
+      'hub.snapshot': () => before,
+      'delivery.action': input => {
+        if (input.action === 'view') return {candidates: [candidate]}
+        if (input.action === 'scan') return {candidates: [candidate], card,
+          takeover: [{key: candidate.key, state: 'ready', release: 'merged', master: 'merged', commit: 'a'.repeat(40),
+            targetCommit: 'b'.repeat(40), detail: '已核实'}]}
+        assert.equal(input.action, 'archiveLegacy')
+        if (++attempts === 1) throw Error('逐仓核验未通过')
+        return {candidates: [candidate], card, snapshot: after}
+      }
+    }})
+    const view = await mount(panel, {host})
+    await view.type({label: '搜索需求或仓库'}, '支付', {replace: true})
+    await view.press({text: '▸ 关联工作区和分支（1）'})
+    await view.press({text: '交付看板'})
+    await view.press({text: '上线与归档'})
+    const archive = {text: '重新核验全部 master 并归档'}
+    await view.press(archive)
+    assert.ok(view.find({type: 'Callout', text: /逐仓核验未通过/}))
+    assert.ok(view.find({text: target.name}))
+    await view.press(archive)
+    assert.equal(view.find({text: target.name}), null)
+    assert.ok(view.find({text: other.name}))
+    assert.ok(view.find({type: 'Callout', text: /列表已刷新/}))
+    assert.ok(view.find({text: '▾ 关联工作区和分支（1）'}))
+    assert.ok(view.find({type: 'Tab', text: /进行中 \(1\)/}))
+    assert.ok(view.find({type: 'Tab', text: /已归档 \(2\)/}))
+    await view.post('hub.updated', before)
+    assert.equal(view.find({text: target.name}), null)
+    await view.select({label: '需求状态分组'}, 'archived')
+    assert.ok(view.find({text: target.name}))
+    assert.equal(view.find({text: historical.name}), null)
+    assert.deepEqual(view.errors, [])
+    view.unmount()
+  })
+
   test('renders features, git/agent badges, search, tabs, and opens MR link via shell.openExternal', async () => {
     const snap = buildMockSnapshot()
     const host = mockHost({
@@ -1101,31 +1148,13 @@ describe('panel UI', () => {
   })
 
   test('renders card-scoped forms inline at the bottom of the target card while keeping global views at the top', async () => {
-    const parsePath = (raw: unknown): number[] => {
-      if (Array.isArray(raw)) {
-        return raw.map((n) => Number(n))
-      }
-      if (typeof raw === 'string') {
-        const nums = raw.match(/\d+/g)
-        return nums ? nums.map((n) => Number(n)) : []
-      }
-      return []
-    }
-
-    const isDescendantPath = (child: readonly number[], ancestor: readonly number[]): boolean => {
+    const parsePath = (raw: string) => raw.split('/')
+    const isDescendantPath = (child: readonly string[], ancestor: readonly string[]): boolean => {
       if (child.length <= ancestor.length) return false
       for (let i = 0; i < ancestor.length; i += 1) {
         if (child[i] !== ancestor[i]) return false
       }
       return true
-    }
-
-    const comparePaths = (a: readonly number[], b: readonly number[]): number => {
-      const len = Math.min(a.length, b.length)
-      for (let i = 0; i < len; i += 1) {
-        if (a[i] !== b[i]) return a[i] - b[i]
-      }
-      return a.length - b.length
     }
 
     const snap = buildMockSnapshot({
@@ -1179,11 +1208,9 @@ describe('panel UI', () => {
       assert.equal(attachButtons.length, 2)
 
       const tabsPath = parsePath(tabsNode.path)
-      const searchPath = parsePath(searchNode.path)
       const card1TitlePath = parsePath(card1TitleNode.path)
       const card2TitlePath = parsePath(card2TitleNode.path)
       const drawerPath = parsePath(drawerTitleNode.path)
-      const card2ActionButtonPath = parsePath(attachButtons[1].path)
 
       // Feature cards live at Tabs -> Tab[active] -> Stack -> Box[i]
       const cardDepth = tabsPath.length + 3
@@ -1198,8 +1225,9 @@ describe('panel UI', () => {
         true,
         `expected "${headingNeedle}" to be inside Tabs`
       )
+      const renderOrder = view.findAll({}).map(node => node.path)
       assert.ok(
-        comparePaths(drawerPath, searchPath) > 0,
+        renderOrder.indexOf(searchNode.path) < renderOrder.indexOf(drawerTitleNode.path),
         `expected "${headingNeedle}" to appear after search input`
       )
       // Must be inside 2nd card and NOT 1st card
@@ -1215,7 +1243,7 @@ describe('panel UI', () => {
       )
       // Must appear AFTER the 2nd card's action bar
       assert.ok(
-        comparePaths(drawerPath, card2ActionButtonPath) > 0,
+        renderOrder.indexOf(drawerTitleNode.path) > renderOrder.indexOf(attachButtons[1].path),
         `expected "${headingNeedle}" to expand below the 2nd card action bar`
       )
     }
@@ -1225,11 +1253,11 @@ describe('panel UI', () => {
       const tabsNode = view.find({ type: 'Tabs',label:'需求状态分组' })
       const headingNode = view.find({ text: headingNeedle })
       assert.ok(searchNode && tabsNode && headingNode, `expected global view "${String(headingNeedle)}"`)
-      const searchPath = parsePath(searchNode.path)
       const tabsPath = parsePath(tabsNode.path)
       const headingPath = parsePath(headingNode.path)
       assert.equal(isDescendantPath(headingPath, tabsPath), false)
-      assert.ok(comparePaths(headingPath, searchPath) < 0)
+      const renderOrder = view.findAll({}).map(node => node.path)
+      assert.ok(renderOrder.indexOf(headingNode.path) < renderOrder.indexOf(searchNode.path))
     }
 
     // 1. 「关联仓」 on 2nd card expands inline below 2nd card's action bar and toggles closed on 2nd press

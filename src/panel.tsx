@@ -117,6 +117,7 @@ const tabAtom = atom<'active' | 'archived'>('hub.tab', 'active', { persist: 'plu
 const activeViewAtom = atom<ActiveView>('hub.activeView', { kind: 'none' }, { persist: 'plugin' })
 const creatingAtom = atom('hub.creating', false)
 const feedbackAtom = atom<FeedbackState>('hub.feedback', null)
+const archiveBusyAtom = atom('hub.archiveBusy', '')
 const removalAtom = atom<{ token: string; targets: string[]; deleteBranches?: boolean } | null>('hub.removal', null)
 const confirmDeleteAtom = atom<string | null>('hub.confirmDelete', null)
 
@@ -542,7 +543,7 @@ async function handleLaunchCrossAgentSubmit(featureId: string): Promise<void> {
     })
   )
   if (res) {
-    set(snapshotAtom, res.snapshot)
+    acceptSnapshot(res.snapshot)
     closeCrossAgentDrawer()
     set(feedbackAtom, {
       tone: res.crossAgent.handoff?.state === 'rejected' ? 'danger' :
@@ -663,7 +664,7 @@ async function handleFocusCrossAgent(featureId: string): Promise<void> {
 async function handleClearCrossAgent(featureId: string): Promise<void> {
   const res = await runAction(() => plugin.request('feature.clearCrossAgent', { featureId }))
   if (res) {
-    set(snapshotAtom, res.snapshot)
+    acceptSnapshot(res.snapshot)
     set(feedbackAtom, {
       tone: 'neutral',
       title: `已解绑「${res.feature.name}」的跨仓会话`
@@ -803,7 +804,7 @@ async function handleEditFeatureSubmit(featureId: string): Promise<void> {
         ...(read(formWindowsRefs).length || snapshot?.features.find(f => f.id === featureId)?.remoteRefs ? {remoteRefs:read(formWindowsRefs)} : {})})
   )
   if (res) {
-    set(snapshotAtom, res.snapshot)
+    acceptSnapshot(res.snapshot)
     closeActiveView()
     set(feedbackAtom, { tone: 'success', title: `已更新需求「${res.feature.name}」` })
   }
@@ -830,7 +831,7 @@ async function handleBatchCreateSubmit(featureId: string): Promise<void> {
     })
   )
   if (res) {
-    set(snapshotAtom, res.snapshot)
+    acceptSnapshot(res.snapshot)
     closeActiveView()
     set(feedbackAtom, formatBatchFeedback(res.feature.name, res.results))
   }
@@ -852,7 +853,7 @@ async function handleAttachWorkspacesSubmit(featureId: string): Promise<void> {
     })
   )
   if (res) {
-    set(snapshotAtom, res.snapshot)
+    acceptSnapshot(res.snapshot)
     closeActiveView()
     set(feedbackAtom, {
       tone: 'success',
@@ -878,7 +879,7 @@ async function handleDetachWorkspace(
     return last
   })
   if (res) {
-    set(snapshotAtom, res.snapshot)
+    acceptSnapshot(res.snapshot)
   }
 }
 
@@ -894,7 +895,7 @@ async function handleDetachBranchRef(
     })
   )
   if (res) {
-    set(snapshotAtom, res.snapshot)
+    acceptSnapshot(res.snapshot)
   }
 }
 
@@ -903,7 +904,7 @@ async function handleCheckoutBranch(projectId: string, branch: string,featureId?
     plugin.request('branch.checkout', { projectId, branch,...(featureId ? {featureId} : {}) })
   )
   if (res) {
-    set(snapshotAtom, res.snapshot)
+    acceptSnapshot(res.snapshot)
     set(feedbackAtom, {
       tone: res.ok ? 'success' : res.dirtyCount ? 'warning' : 'danger',
       title: res.message
@@ -920,7 +921,7 @@ async function handleCreateWorktreeFromBranch(
     plugin.request('branch.createWorktree', { featureId, projectId, branch })
   )
   if (res) {
-    set(snapshotAtom, res.snapshot)
+    acceptSnapshot(res.snapshot)
     set(feedbackAtom, {
       tone: 'success',
       title: `已基于分支「${branch}」创建独立 Worktree 并打开`
@@ -965,7 +966,7 @@ async function handleAddMrSubmit(featureId: string): Promise<void> {
     })
   )
   if (res) {
-    set(snapshotAtom, res.snapshot)
+    acceptSnapshot(res.snapshot)
     closeActiveView()
     set(feedbackAtom, { tone: 'success', title: '已添加 MR 链接' })
   }
@@ -976,7 +977,7 @@ async function handleRemoveMrLink(featureId: string, linkId: string): Promise<vo
     plugin.request('feature.removeMrLink', { featureId, linkId })
   )
   if (res) {
-    set(snapshotAtom, res.snapshot)
+    acceptSnapshot(res.snapshot)
   }
 }
 
@@ -989,14 +990,20 @@ async function handleOpenMrLink(url: string): Promise<void> {
 }
 
 async function handleArchiveToggle(feature: FeatureGroup): Promise<void> {
+  if (read(busyAtom)) return
+  set(archiveBusyAtom, feature.id)
   const nextStatus: FeatureStatus = feature.status === 'archived' ? 'in-progress' : 'archived'
   const res = await runAction(() =>
     plugin.request('feature.update', { id: feature.id, status: nextStatus })
-  )
+  ).finally(() => set(archiveBusyAtom, ''))
   if (res) {
-    set(snapshotAtom, res.snapshot)
+    acceptSnapshot(res.snapshot)
+    if (read(snapshotAtom)?.features.find(f => f.id === feature.id)?.status !== nextStatus) {
+      showError('需求状态未更新', new Error('请刷新后核对当前状态'))
+      return
+    }
     set(feedbackAtom, {
-      tone: 'neutral',
+      tone: 'success',
       title: nextStatus === 'archived' ? `已归档「${feature.name}」` : `已恢复「${feature.name}」`
     })
   }
@@ -1013,7 +1020,7 @@ async function handleDeleteFeature(featureId: string): Promise<void> {
   set(removalAtom, null)
   set(confirmDeleteAtom, null)
   if (res) {
-    set(snapshotAtom, res.snapshot)
+    acceptSnapshot(res.snapshot)
     set(feedbackAtom, {
       tone: res.failure ? 'danger' : 'neutral',
       title: res.failure ?? (removal ? '已删除需求及关联 Worktree' : '已删除需求'),
@@ -1029,7 +1036,7 @@ async function handleJumpWorkspace(workspaceId: string,featureId?:string): Promi
 async function handleEnterFocus(featureId: string): Promise<void> {
   const res = await runAction(() => plugin.request('focus.enter', { featureId }))
   if (res) {
-    set(snapshotAtom, res.snapshot)
+    acceptSnapshot(res.snapshot)
     if (res.focus) {
       set(feedbackAtom, {
         tone: 'accent',
@@ -1042,7 +1049,7 @@ async function handleEnterFocus(featureId: string): Promise<void> {
 async function handleExitFocus(): Promise<void> {
   const res = await runAction(() => plugin.request('focus.exit'))
   if (res) {
-    set(snapshotAtom, res.snapshot)
+    acceptSnapshot(res.snapshot)
     set(feedbackAtom, {
       tone: 'success',
       title: `已退出专注模式，恢复 ${res.restoredCount} 个仓库显示状态`
@@ -1065,7 +1072,7 @@ async function handleApplyAutoGroup(
     })
   )
   if (res) {
-    set(snapshotAtom, res.snapshot)
+    acceptSnapshot(res.snapshot)
     set(feedbackAtom, {
       tone: 'success',
       title: targetFeatureId
@@ -1184,6 +1191,7 @@ function deliveryFor(id: string, s = read(snapshotAtom)) {
 function acceptSnapshot(next: DashboardSnapshot) {
   const id = read(crossAgentDrawerFeatureIdAtom)
   const previous = read(snapshotAtom)
+  if (previous?.revision !== undefined && (next.revision ?? -1) <= previous.revision) return
   if (id && previous) {
     const signature = (s: DashboardSnapshot) => {
       const tab = deliveryFor(id,s)
@@ -2220,9 +2228,16 @@ function renderFeatureCard(
       gap="xs"
       background="card"
     >
-      <Row justify="between" align="center" gap="xs" wrap>
-        <Box grow minWidth={0}>
-          <Row gap="xs" align="center" wrap><Text weight="semibold">{feature.name}</Text><Badge>{locationLabel(feature,snapshot)}</Badge></Row>
+      <Row justify="between" align="start" gap="sm" wrap>
+        <Box grow minWidth={0} gap="xs">
+          <Text size="md" weight="semibold">{feature.name}</Text>
+          <Row gap="xs" align="center" wrap>
+            <Badge tone={meta.tone}>{meta.label}</Badge>
+            <Badge>{locationLabel(feature,snapshot)}</Badge>
+            <Text size="xs" muted>{totalItemCount} 仓</Text>
+            {unCheckedOutCount > 0 ? <Badge tone="neutral">{unCheckedOutCount} 未检出</Badge> : null}
+            {isFocused ? <Badge tone="accent">专注中</Badge> : null}
+          </Row>
         </Box>
         <Row gap="xs" align="center" wrap>
           {feature.status !== 'archived' ? (
@@ -2252,14 +2267,13 @@ function renderFeatureCard(
         </Row>
       </Row>
 
-      <Row gap="xs" align="center" wrap>
-        <Badge tone={meta.tone}>{meta.label}</Badge>
-        <Badge>{totalItemCount} 仓</Badge>
-        {unCheckedOutCount > 0 ? <Badge tone="neutral">{unCheckedOutCount} 未检出</Badge> : null}
-        {isFocused ? <Badge tone="accent">专注中</Badge> : null}
-      </Row>
-
-      {renderDelivery(feature, busy)}
+      {renderDelivery(feature, busy, next => {
+        acceptSnapshot(next)
+        if (read(snapshotAtom)?.features.find(f => f.id === feature.id)?.status !== 'archived') {
+          throw new Error('列表尚未确认归档，请刷新后核对当前状态')
+        }
+        set(feedbackAtom, { tone: 'success', title: `已归档「${feature.name}」，列表已刷新` })
+      })}
 
       {feature.notes ? (
         <Text size="xs" muted>
@@ -2443,10 +2457,11 @@ function renderFeatureCard(
           <Button
             size="xs"
             variant="ghost"
+            icon="check"
             disabled={busy}
             onPress={() => handleArchiveToggle(feature)}
           >
-            {feature.status === 'archived' ? '取消归档' : '归档'}
+            {read(archiveBusyAtom) === feature.id ? '正在保存…' : feature.status === 'archived' ? '取消归档' : '归档'}
           </Button>
         </Row>
 
@@ -2698,7 +2713,7 @@ export default function Panel() {
       ) : null}
 
       {feedback ? (
-        <Callout tone={feedback.tone} title={feedback.title}>
+        <Callout key="feedback" tone={feedback.tone} title={feedback.title}>
           <Stack gap="xs">
             {feedback.details?.map((line, index) => (
               <Text key={index} size="xs">
@@ -2785,11 +2800,12 @@ export default function Panel() {
         <Skeleton shape="block" lines={5} label="正在加载跨项目需求..." />
       ) : snapshot ? (
         <Tabs
+          key="feature-status-tabs"
           label="需求状态分组"
           value={currentTab}
           onChange={(value) => set(tabAtom, value === 'archived' ? 'archived' : 'active')}
         >
-          <Tab value="active" label={`进行中 (${allActiveFeatures.length})`}>
+          <Tab key="active" value="active" label={`进行中 (${allActiveFeatures.length})`}>
             {renderFeatureList(
               filteredActive,
               snapshot,
@@ -2801,7 +2817,7 @@ export default function Panel() {
               busy
             )}
           </Tab>
-          <Tab value="archived" label={`已归档 (${allArchivedFeatures.length})`}>
+          <Tab key="archived" value="archived" label={`已归档 (${allArchivedFeatures.length})`}>
             {renderFeatureList(
               filteredArchived,
               snapshot,

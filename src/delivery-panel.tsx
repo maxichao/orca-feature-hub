@@ -1,7 +1,7 @@
-import { atom, Badge, Box, Button, Callout, Checkbox, Input, plugin, read, Row, Select, set, Stack, Text, Textarea } from 'orca'
+import { atom, Badge, Box, Button, Callout, Checkbox, Input, plugin, read, Row, Select, set, Spinner, Stack, Text, Textarea } from 'orca'
 import type { DeliveryAction, DeliveryDraft, DeliveryView } from './delivery'
 import { acceptedFingerprint, dispatchKey, evidenceFingerprint, evidenceLifetime, missingDispatch } from './delivery'
-import type { FeatureGroup } from './protocol'
+import type { DashboardSnapshot, FeatureGroup } from './protocol'
 
 type Tab = '交付进度' | '拆分与派工' | '联调与验收' | '上线与归档'
 const tabs: Tab[] = ['交付进度', '拆分与派工', '联调与验收', '上线与归档']
@@ -13,6 +13,19 @@ const queryAtom = atom('delivery.query', '')
 const confirmAtom = atom('delivery.confirm', '')
 const busyAtom = atom('delivery.busy', false)
 const errorAtom = atom('delivery.error', '')
+const archiveAction = atom<DeliveryAction['action'] | null>('delivery.archiveAction', null)
+const identifiers = atom<Record<string, boolean>>('delivery.identifiers', {})
+
+function repositoryDetails(key: string, value: string) {
+  const expanded = read(identifiers)[key]
+  return <Box minWidth={0} gap="xs">
+    <Text size="xs" muted truncate={!expanded}>{value}</Text>
+    {value.length > 16 ? <Button size="xs" variant="ghost" icon={expanded ? 'close' : 'expand'}
+      onPress={() => set(identifiers, { ...read(identifiers), [key]: !expanded })}>
+      {expanded ? '收起标识' : '查看完整标识'}
+    </Button> : null}
+  </Box>
+}
 
 function drafts(view: DeliveryView) {
   const groups = [...new Set(view.candidates.map(c => c.projectId))]
@@ -24,13 +37,18 @@ function drafts(view: DeliveryView) {
   })
 }
 
-async function run(input: DeliveryAction, resetDraft = false) {
+async function run(input: DeliveryAction, resetDraft = false, onArchived?: (snapshot: DashboardSnapshot) => void) {
   if (read(busyAtom)) return
   set(busyAtom, true)
   set(errorAtom, '')
   set(confirmAtom, '')
+  if (onArchived) set(archiveAction, input.action)
   try {
     const view = await plugin.request('delivery.action', input, {timeoutMs: 120000})
+    if (onArchived) {
+      if (!view.snapshot) throw new Error('未收到持久化后的需求列表，请刷新后核对状态')
+      onArchived(view.snapshot)
+    }
     if (read(openCard) !== input.id) return
     set(viewAtom, view)
     if (input.action === 'view' && !view.card?.projects.length && view.candidates.length && !view.card?.legacySnapshot && !view.card?.snapshot) {
@@ -39,18 +57,18 @@ async function run(input: DeliveryAction, resetDraft = false) {
     }
     if (resetDraft) set(scopeDraft, drafts(view))
   } catch (error) { set(errorAtom, error instanceof Error ? error.message : '交付操作未完成') }
-  finally { set(busyAtom, false) }
+  finally { set(archiveAction, null); set(busyAtom, false) }
 }
 
 function edit(index: number, patch: Partial<DeliveryDraft>) {
   set(scopeDraft, read(scopeDraft).map((row, i) => i === index ? {...row, ...patch} : row))
 }
 
-export function renderDelivery(feature: Pick<FeatureGroup, 'id' | 'status'>, disabled: boolean) {
+export function renderDelivery(feature: Pick<FeatureGroup, 'id' | 'status'>, disabled: boolean, onArchived?: (snapshot: DashboardSnapshot) => void) {
   const id = feature.id
   const opened = read(openCard) === id
   const busy = disabled || read(busyAtom)
-  const head = <Button size="xs" variant="outline" disabled={busy} onPress={() => {
+  const head = <Button size="xs" variant={opened ? 'ghost' : 'outline'} icon={opened ? 'close' : 'layers'} disabled={busy} onPress={() => {
     if (opened) { set(openCard, ''); return }
     set(openCard, id)
     set(selectedTab, '交付进度')
@@ -63,8 +81,15 @@ export function renderDelivery(feature: Pick<FeatureGroup, 'id' | 'status'>, dis
   const view = read(viewAtom)
   const failure = read(errorAtom)
   const card = view?.card
-  const text = (label: string, action: 'scan' | 'refresh' | 'dispatch' | 'suggest' | 'integrate' | 'openIntegration' | 'accept' | 'archive' | 'archiveLegacy', off = false) =>
-    <Button size="xs" variant="outline" disabled={busy || off} onPress={() => run({id, action})}>{label}</Button>
+  const pending = read(archiveAction)
+  const text = (label: string, action: 'scan' | 'refresh' | 'dispatch' | 'suggest' | 'integrate' | 'openIntegration' | 'accept' | 'archive' | 'archiveLegacy', off = false) => {
+    const isArchive = action === 'archive' || action === 'archiveLegacy'
+    return <Button size="xs" variant={isArchive ? undefined : 'outline'} tone={isArchive ? 'accent' : undefined}
+      icon={isArchive ? 'check' : action === 'refresh' || action === 'scan' ? 'refresh' : undefined}
+      disabled={busy || off} onPress={() => run({id, action}, false, isArchive ? onArchived : undefined)}>
+      {pending === action ? (action === 'archiveLegacy' ? '正在逐仓核验…' : '正在保存上线快照…') : label}
+    </Button>
+  }
   const archived = feature.status === 'archived' || !!card?.snapshot || !!card?.legacySnapshot
   const accepted = !!card && !!acceptedFingerprint(card, Date.now())
   const passed = !!card && !!evidenceFingerprint(card, Date.now())
@@ -77,10 +102,14 @@ export function renderDelivery(feature: Pick<FeatureGroup, 'id' | 'status'>, dis
     {view?.takeover?.map(row => {
       const candidate = view.candidates.find(item => item.key === row.key)
       const remote = (state: typeof row.master) => state === 'merged' ? '已包含' : state === 'unmerged' ? '未包含' : '未知'
-      return <Box key={row.key} border padding="xs" gap="xs">
+      return <Box key={row.key} border radius="sm" padding="sm" gap="xs">
         <Text weight="semibold">{candidate?.name ?? row.key}</Text>
-        <Text size="xs" muted>{[candidate?.branch, candidate?.workspaceId, row.commit?.slice(0, 8), row.summary].filter(Boolean).join(' · ')}</Text>
-        <Text size="xs">{`release：${remote(row.release)} · master：${remote(row.master)}`}</Text>
+        {repositoryDetails(JSON.stringify([id, 'takeover', row.key]), [candidate?.branch, candidate?.workspaceId, row.commit].filter(Boolean).join(' · '))}
+        {row.summary ? <Text size="xs" muted>{row.summary}</Text> : null}
+        <Row gap="xs" wrap>
+          <Badge tone={row.release === 'merged' ? 'success' : 'neutral'}>{`release · ${remote(row.release)}`}</Badge>
+          <Badge tone={row.master === 'merged' ? 'success' : 'neutral'}>{`master · ${remote(row.master)}`}</Badge>
+        </Row>
         <Text size="xs" muted>{row.detail}</Text>
       </Box>
     })}
@@ -95,21 +124,23 @@ export function renderDelivery(feature: Pick<FeatureGroup, 'id' | 'status'>, dis
     const task = card.dispatch[key]
     const report = card.evidence[key]
     const fresh = !!report && (archived || Date.now() - report.checkedAt <= evidenceLifetime)
-    return <Box key={key} border padding="xs" gap="xs">
-      <Row justify="between" wrap><Text weight="semibold">{project.name}</Text><Badge>{fresh ? `${report.count} 项自测通过` : task?.state === 'sent' ? '已发 · 等待证据' : task?.state === 'pending' ? '发送状态待核对 · 不重派' : '待补派'}</Badge></Row>
-      <Text size="xs">{project.branch} · {project.task}</Text>
+    return <Box key={key} border radius="sm" padding="sm" gap="xs">
+      <Row justify="between" gap="xs" wrap><Text weight="semibold">{project.name}</Text><Badge tone={fresh ? 'success' : 'neutral'}>{fresh ? `${report.count} 项自测通过` : task?.state === 'sent' ? '已发 · 等待证据' : task?.state === 'pending' ? '发送状态待核对 · 不重派' : '待补派'}</Badge></Row>
+      {repositoryDetails(JSON.stringify([id, 'project', key]), project.branch)}
+      {project.task ? <Text size="xs">{project.task}</Text> : null}
       <Text size="xs" muted>{'验收：' + project.acceptance}</Text>
-      {showEvidence && fresh ? <Text size="xs">{report.commit + ' · ' + report.summary}</Text> : null}
+      {showEvidence && fresh ? <>{repositoryDetails(JSON.stringify([id, 'evidence', key]), report.commit)}<Text size="xs">{report.summary}</Text></> : null}
       {showEvidence && !fresh ? <Text size="xs" muted>尚未核实当前提交的通过证据</Text> : null}
       {showEvidence && !fresh && task?.settled && !archived ? <Button size="xs" variant="outline" disabled={busy}
         onPress={() => void run({id, action: 'recheck', key: project.key})}>请求复核自测</Button> : null}
     </Box>
   })
-  return <Box border padding="sm" gap="xs">
-    <Row justify="between" wrap>{head}{card?.version ? <Badge>{'范围 v' + card.version}</Badge> : null}</Row>
+  return <Box border radius="md" padding="sm" gap="sm">
+    <Row justify="between" align="center" gap="xs" wrap><Text weight="semibold">交付看板</Text>{card?.version ? <Badge>{'范围 v' + card.version}</Badge> : null}{head}</Row>
     {card?.takeover ? <Badge>已接管已有需求</Badge> : null}
-    <Row gap="xs" wrap>{tabs.map(tab => <Button key={tab} size="xs" variant={selected === tab ? 'outline' : 'ghost'}
+    <Row gap="xs" wrap>{tabs.map(tab => <Button key={tab} size="xs" tone={selected === tab ? 'accent' : undefined} variant={selected === tab ? 'outline' : 'ghost'}
       onPress={() => set(selectedTab, tab)}>{tab}</Button>)}</Row>
+    {pending ? <Spinner label="正在核验并归档，请稍候。" /> : null}
     {failure ? <Callout tone="danger" title="交付操作未完成">{failure}</Callout> : null}
     {view?.problem ? <Text size="xs" muted>{view.problem}</Text> : null}
     {!view ? <Text size="sm" muted>读取范围中…</Text> : null}
@@ -174,7 +205,8 @@ export function renderDelivery(feature: Pick<FeatureGroup, 'id' | 'status'>, dis
         disabled={busy || archived || !accepted} onPress={() => void run({id, action: 'preview', target})}>{`预演 ${target}`}</Button>)}</Row>
       {view?.plan ? <Box border padding="xs" gap="xs">
         <Text weight="semibold">{`预演通过 · ${view.plan.target}`}</Text>
-        {view.plan.rows.map(row => <Text key={row.key} size="xs">{(card.projects.find(p => p.key === row.key)?.name ?? '') + '：' + row.commit + ' → ' + row.targetCommit}</Text>)}
+        {view.plan.rows.map(row => <Box key={row.key} gap="xs"><Text size="xs">{card.projects.find(p => p.key === row.key)?.name ?? ''}</Text>
+          {repositoryDetails(JSON.stringify([id, 'plan', row.key]), row.commit + ' → ' + row.targetCommit)}</Box>)}
         <Input label={`确认推送，请输入 ${view.plan.target}`} value={read(confirmAtom)} onChange={value => set(confirmAtom, value)} />
         <Button size="xs" tone="danger" disabled={busy || read(confirmAtom) !== view.plan.target} onPress={() => {
           const plan = view.plan
@@ -182,7 +214,11 @@ export function renderDelivery(feature: Pick<FeatureGroup, 'id' | 'status'>, dis
         }}>{`确认并推送 ${view.plan.target}`}</Button>
       </Box> : null}
       {card.results?.rows.map(row => <Text key={row.key} size="xs">{(card.projects.find(p => p.key === row.key)?.name ?? '') + ' · ' + row.detail}</Text>)}
-      {(card.snapshot?.proof ?? card.legacySnapshot?.proof ?? view?.production)?.map(row => <Text key={row.key} size="xs">{`master 已包含 ${row.commit} · 远端 ${row.targetCommit}`}</Text>)}
+      {(card.snapshot?.proof ?? card.legacySnapshot?.proof ?? view?.production)?.map(row => <Box key={row.key} gap="xs">
+        <Row gap="xs" wrap><Badge tone="success">master 已包含</Badge>
+          <Text size="xs">{card.projects.find(p => p.key === row.key)?.name ?? card.legacySnapshot?.projects.find(p => p.key === row.key)?.name ?? ''}</Text></Row>
+        {repositoryDetails(JSON.stringify([id, 'proof', row.key]), `${row.commit} · 远端 ${row.targetCommit}`)}
+      </Box>)}
       <Row gap="xs" wrap>{text('核对远端 master', 'refresh', archived || !accepted)}{text('保存上线快照并归档', 'archive', archived || !accepted || view?.production?.length !== card.projects.length)}</Row>
     </Stack> : null}
   </Box>

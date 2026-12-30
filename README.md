@@ -83,7 +83,7 @@ orca plugin install maxichao/orca-feature-hub
 指定某个版本标签或分支（可选）：
 
 ```sh
-orca plugin install maxichao/orca-feature-hub@v0.2.20
+orca plugin install maxichao/orca-feature-hub@v0.2.21
 ```
 
 ### 2. 从私有 GitHub 仓库安装

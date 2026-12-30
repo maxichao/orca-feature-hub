@@ -1223,6 +1223,10 @@ describe('worker integration', () => {
       await view.press({text: '上线与归档'})
       assert.equal((host.data().storage.featureHubDeliveryV1 as Record<string, unknown>)[feature.id], undefined)
       await view.press({text: '重新核验全部 master 并归档'})
+      assert.equal(view.find({text: feature.name}), null)
+      assert.ok(view.find({type: 'Callout', text: /列表已刷新/}))
+      await view.select({label: '需求状态分组'}, 'archived')
+      assert.ok(view.find({text: feature.name}))
       const after = await worker.request('hub.snapshot', {})
       assert.equal(after.features.find(item => item.id === feature.id)?.status, 'archived')
       const stored = host.data().storage.featureHubDeliveryV1 as Record<string, {version: number; projects: unknown[]; legacySnapshot?: {projects: unknown[]; proof: {commit: string}[]}; accepted?: unknown}>

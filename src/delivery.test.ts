@@ -71,6 +71,7 @@ function fixture(initial = projects.slice(0, 2)) {
     return view.card
   }
   return {board, context, sends, pushes, reject, head, production, scans, finish, accept, cards: () => cards, archiveCalls: () => archiveCalls,
+    seedEmpty: () => { cards[id] = {version: 0, projects: [], autoArchive: true, autoRelease: false, dispatch: {}, evidence: {}} },
     setLost: () => { lost = true }, age: () => { now += evidenceLifetime + 1 }}
 }
 
@@ -159,6 +160,53 @@ test('legacy card scan supplies commits and takeover needs no manual SHA or disp
   assert.equal(adopted.card?.projects.length, 2)
   assert.equal((await f.board.handle({id, action: 'preview', target: 'master'})).plan?.rows.length, 2)
   assert.equal(f.sends.length, 0)
+})
+
+test('legacy takeover derives complete scope from verified bindings with blank notes and accepts partial remote containment', async () => {
+  const f = fixture()
+  f.seedEmpty()
+  f.context.notes = '   '
+  f.scans.set('a', {key: 'a', commit, summary: 'Existing delivery commit', state: 'ready', detail: 'verified', release: 'unmerged', master: 'unmerged'})
+  f.scans.set('b', {key: 'b', commit, summary: 'Existing delivery commit', state: 'ready', detail: 'verified', release: 'unmerged', master: 'merged'})
+  const adopted = await f.board.handle({id, action: 'takeover', confirmation: '接管'})
+  assert.equal(adopted.card?.version, 1)
+  assert.equal(adopted.card?.projects.length, 2)
+  assert.ok(adopted.card?.projects.every(project => project.task === '' && project.acceptance === ''))
+  assert.equal(adopted.card?.evidence && Object.keys(adopted.card.evidence).length, 0)
+  assert.equal(adopted.card?.accepted, undefined)
+  assert.equal(adopted.card?.dispatch && Object.keys(adopted.card.dispatch).length, 0)
+  const fingerprint = adopted.card?.takeover?.fingerprint
+  const repeated = await f.board.handle({id, action: 'takeover', confirmation: '接管'})
+  assert.equal(repeated.card?.takeover?.fingerprint, fingerprint)
+  assert.equal(f.sends.length, 0)
+})
+
+test('legacy takeover still blocks unknown, dirty, drifted, incomplete and mismatched bindings', async () => {
+  for (const failure of [
+    {state: 'unknown', release: 'unknown', master: 'unknown'},
+    {state: 'dirty', release: 'unmerged', master: 'unmerged'},
+    {state: 'drift', release: 'unmerged', master: 'unmerged'}
+  ] as const) {
+    const f = fixture()
+    f.context.notes = ''
+    f.scans.set('b', {key: 'b', commit, summary: 'Existing commit', detail: 'not verified', ...failure})
+    await assert.rejects(f.board.handle({id, action: 'takeover', confirmation: '接管'}), /接管证据不足/)
+    assert.equal(f.cards()[id], undefined)
+    assert.equal(f.sends.length, 0)
+  }
+  const incomplete = fixture()
+  incomplete.context.complete = false
+  await assert.rejects(incomplete.board.handle({id, action: 'takeover', confirmation: '接管'}), /关联仓库、工作区或分支不完整/)
+  assert.equal(incomplete.cards()[id], undefined)
+  const malformed = fixture()
+  await assert.rejects(malformed.board.handle({id, action: 'takeover', confirmation: '接管', rows: [
+    {key: 'a', task: '', acceptance: '', commit}, {key: 'wrong', task: '', acceptance: '', commit}
+  ]}), /唯一关联仓库或完整需求提交/)
+  assert.equal(malformed.cards()[id], undefined)
+  await assert.rejects(malformed.board.handle({id, action: 'takeover', confirmation: '接管', expectedCommits: [
+    ['a', 'b'.repeat(40)], ['b', commit]
+  ]}), /提交已漂移/)
+  assert.equal(malformed.cards()[id], undefined)
 })
 
 test('legacy archive rechecks an empty-notes card and snapshots existing commits without creating acceptance evidence', async () => {

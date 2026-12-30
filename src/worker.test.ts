@@ -1105,13 +1105,14 @@ describe('worker integration', () => {
     }
   })
 
-  test('legacy empty-notes card archives through the real panel and worker only after isolated remote masters include both commits', async () => {
+  test('legacy blank-notes takeover and archive use the panel, worker, and isolated two-repository Git', async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), 'feature-hub-legacy-archive-'))
     let view: Awaited<ReturnType<typeof mount>> | undefined
     let worker: Awaited<ReturnType<typeof mountWorker>> | undefined
     try {
       const projects: MockProject[] = []
       const workspaces: MockWorkspace[] = []
+      const baseTips: string[] = []
       const masterTips: string[] = []
       for (const key of ['orders', 'payments']) {
         const remote = join(tempRoot, key + '.git')
@@ -1126,6 +1127,7 @@ describe('worker integration', () => {
         runGitSync(path, ['add', 'README.md'])
         runGitSync(path, ['commit', '-m', 'approved base'])
         const base = runGitSync(path, ['rev-parse', 'HEAD'])
+        baseTips.push(base)
         runGitSync(path, ['push', 'origin', `HEAD:refs/heads/master`, `HEAD:refs/heads/release`])
         const branch = 'feature/legacy-refund-approval'
         runGitSync(path, ['checkout', '-b', branch])
@@ -1147,26 +1149,79 @@ describe('worker integration', () => {
         workspaces.push({id: `ws-${key}`, kind: 'worktree', name: key, project: key, projectId: `p-${key}`, path, branch,
           hostId: 'local', status: {state: 'inactive', unread: false, terminalCount: 0, lastActivityAt: null}})
       }
-      const host = mockHost({results: {
+      const results = {
         'project.list': () => ({projects, truncated: false}),
         'workspace.list': () => ({workspaces, truncated: false}),
         'workspace.readContext': () => null,
         'agents.list': () => ({agents: []}),
         'statusBar.update': () => ({ok: true})
-      }})
+      }
+      let host = mockHost({results})
       worker = await mountWorker(main, {host})
-      const feature = (await worker.request('feature.create', {name: '退票改签审批优化', notes: '', workspaceIds: ['ws-orders', 'ws-payments']})).feature
+      const takeoverFeature = (await worker.request('feature.create', {name: '退票改签审批优化接管复现', notes: '   ', workspaceIds: ['ws-orders', 'ws-payments']})).feature
+      const paymentRemote = join(tempRoot, 'payments.git')
+      runGitSync(paymentRemote, ['update-ref', 'refs/heads/master', baseTips[1]])
+      runGitSync(paymentRemote, ['update-ref', '-d', 'refs/heads/release'])
+      await assert.rejects(worker.request('delivery.action', {id: takeoverFeature.id, action: 'takeover', confirmation: '接管'}), /远端 release\/master 未知/)
+      runGitSync(paymentRemote, ['update-ref', 'refs/heads/release', baseTips[1]])
+      const branches = () => ['orders', 'payments'].flatMap(key => [key, key + '.git'].map(dir =>
+        runGitSync(join(tempRoot, dir), ['for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads'])))
+      const refsBeforeTakeover = branches()
       view = await mount(relayPanel, {host})
       await view.press({text: '交付看板'})
+      await view.press({text: '拆分与派工'})
+      assert.ok(view.find({text: '接管已有需求'}))
       await view.press({text: '上线与归档'})
-      assert.ok(view.find({text: '重新核验全部 master 并归档'}))
+      assert.ok(view.find({text: '接管已有需求'}))
+      await assert.rejects(worker.request('delivery.action', {id: takeoverFeature.id, action: 'archiveLegacy'}), /逐仓核验未通过/)
+      assert.equal((host.data().storage.featureHubDeliveryV1 as Record<string, unknown> | undefined)?.[takeoverFeature.id], undefined)
+      await view.type({label: '确认接管请输入 接管'}, '接管', {replace: true})
+      await view.press({text: '接管已有需求'})
+      const adopted = host.data().storage.featureHubDeliveryV1 as Record<string, {version: number; projects: {task: string; acceptance: string}[]; takeover?: {fingerprint: string}; dispatch: Record<string, unknown>}>
+      assert.equal(adopted[takeoverFeature.id]?.version, 1)
+      assert.equal(adopted[takeoverFeature.id]?.projects.length, 2)
+      assert.ok(adopted[takeoverFeature.id]?.projects.every(project => !project.task && !project.acceptance))
+      assert.match(adopted[takeoverFeature.id]?.takeover?.fingerprint ?? '', /^takeover:/)
+      assert.deepEqual(adopted[takeoverFeature.id]?.dispatch ?? {}, {})
+      assert.equal((await worker.request('hub.snapshot', {})).features.find(item => item.id === takeoverFeature.id)?.status, 'in-progress')
+      const fingerprint = adopted[takeoverFeature.id]?.takeover?.fingerprint
+      await worker.request('delivery.action', {id: takeoverFeature.id, action: 'takeover', confirmation: '接管'})
+      assert.equal((host.data().storage.featureHubDeliveryV1 as typeof adopted)[takeoverFeature.id]?.takeover?.fingerprint, fingerprint)
+      assert.deepEqual(branches(), refsBeforeTakeover)
+      const splitFeature = (await worker.request('feature.create', {name: '空账本接管', notes: '', workspaceIds: ['ws-orders', 'ws-payments']})).feature
+      const storage = host.data().storage
+      await view.unmount()
+      view = undefined
+      await worker.deactivate()
+      host = mockHost({results, storage: {...storage, featureHubDeliveryV1: {
+        ...storage.featureHubDeliveryV1 as typeof adopted,
+        [splitFeature.id]: {version: 0, projects: [], autoArchive: true, autoRelease: false, dispatch: {}, evidence: {}}
+      }}})
+      worker = await mountWorker(main, {host})
+      assert.equal(((await worker.request('delivery.action', {id: takeoverFeature.id, action: 'view'})).card?.takeover?.fingerprint), fingerprint)
+      view = await mount(relayPanel, {host})
+      await view.type({label: '搜索需求或仓库'}, splitFeature.name, {replace: true})
+      await view.press({text: '交付看板'})
+      await view.press({text: '拆分与派工'})
+      assert.equal((host.data().storage.featureHubDeliveryV1 as typeof adopted)[splitFeature.id].version, 0)
+      await view.type({label: '确认接管请输入 接管'}, '接管', {replace: true})
+      await view.press({text: '接管已有需求'})
+      const split = await worker.request('delivery.action', {id: splitFeature.id, action: 'view'})
+      assert.equal(split.card?.takeover?.fingerprint, fingerprint)
+      assert.ok(split.card?.projects.every(project => !project.task && !project.acceptance))
+      assert.equal(split.card?.accepted, undefined)
+      assert.deepEqual(split.card?.dispatch, {})
+      assert.deepEqual(branches(), refsBeforeTakeover)
+      await view.unmount()
+      view = undefined
+      runGitSync(paymentRemote, ['update-ref', 'refs/heads/master', masterTips[1]])
+      const feature = (await worker.request('feature.create', {name: '退票改签审批优化', notes: '', workspaceIds: ['ws-orders', 'ws-payments']})).feature
       assert.equal((await worker.request('hub.snapshot', {})).features.find(item => item.id === feature.id)?.status, 'in-progress')
-      const beforeArchive = host.data().storage.featureHubDeliveryV1 as Record<string, {legacySnapshot?: unknown; dispatch: Record<string, unknown>}>
-      assert.equal(beforeArchive[feature.id]?.legacySnapshot, undefined)
-      assert.deepEqual(beforeArchive[feature.id]?.dispatch, {})
-      const preview = await worker.request('delivery.action', {id: feature.id, action: 'scan'})
-      assert.equal(preview.takeover?.length, 2)
-      assert.ok(preview.takeover.every(row => row.state === 'ready' && row.master === 'merged' && row.release === 'unmerged'))
+      view = await mount(relayPanel, {host})
+      await view.type({label: '搜索需求或仓库'}, feature.name, {replace: true})
+      await view.press({text: '交付看板'})
+      await view.press({text: '上线与归档'})
+      assert.equal((host.data().storage.featureHubDeliveryV1 as Record<string, unknown>)[feature.id], undefined)
       await view.press({text: '重新核验全部 master 并归档'})
       const after = await worker.request('hub.snapshot', {})
       assert.equal(after.features.find(item => item.id === feature.id)?.status, 'archived')
